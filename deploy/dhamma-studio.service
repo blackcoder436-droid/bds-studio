@@ -1,0 +1,14 @@
+[Unit]
+Description=Kyar Yeik Dhamma Studio (Web UI + MCP Server)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/bds-studio
+ExecStart=/usr/bin/node /opt/bds-studio/server/index.js
+Restart=always
+RestartSec=3
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=multi-user.target

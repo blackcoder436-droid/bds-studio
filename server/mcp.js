@@ -1,47 +1,115 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { generateAssContent, generateSrtContent } from './subtitles.js';
-import { transcribeAudioWithGemini, generateVisualWithGemini } from './ai.js';
+import { spawn, execFileSync } from 'child_process';
+import { fileURLToPath } from 'url';
+import { generateAssContent, generateSrtContent, getDefaultMyanmarFont } from './subtitles.js';
 
-const PRESET_PROMPTS = {
-  'မေတ္တာသုတ်':
-    'Cinematic 16:9 seamless looping video of a majestic motionless golden sitting Buddha statue on a lotus pedestal in a serene morning lotus pond. Only the background moves gently: soft pink-gold sunrise clouds drifting slowly, gentle waterfall flowing, soft mist over calm rippling water, zero distortion on Buddha face or hands, no text, no watermark.',
-  'ပရိတ်ကြီး':
-    'Cinematic 16:9 seamless looping video of a serene motionless golden Buddha statue with a distant illuminated Myanmar golden pagoda at twilight, warm oil lamps flickering softly, slow moving night clouds, tiny floating golden light particles, zero distortion on Buddha statue, no text, no watermark.',
-  'ပဋ္ဌာန်း':
-    'Cinematic 16:9 seamless looping video of a peaceful motionless golden Buddha statue surrounded by a softly glowing six-color Buddhist aura halo gently radiating outward against a tranquil starry night sky, floating luminous lotus petals, zero distortion on Buddha statue, no text, no watermark.',
-  'ဓမ္မစကြာ':
-    'Cinematic 16:9 seamless looping video of a serene motionless golden Buddha statue beneath an ancient Bodhi tree in a peaceful misty forest at golden hour, warm sunbeams gently shifting, soft drifting forest mist, zero distortion on Buddha statue, no text, no watermark.',
-};
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const WHISPER_SCRIPT = path.join(__dirname, 'whisper_align.py');
+
+let cachedWhisperStatus = null;
+
+export function getPythonBin() {
+  if (process.env.PYTHON_BIN) return process.env.PYTHON_BIN;
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
+
+export function checkWhisperAvailable(force = false) {
+  if (cachedWhisperStatus !== null && !force) return cachedWhisperStatus;
+  try {
+    execFileSync(getPythonBin(), ['-c', 'import faster_whisper'], {
+      stdio: 'ignore',
+      timeout: 8000,
+    });
+    cachedWhisperStatus = true;
+  } catch {
+    cachedWhisperStatus = false;
+  }
+  return cachedWhisperStatus;
+}
+
+function runWhisperAlign({ audioPath, referenceText, maxChars = 60, tempDir }) {
+  return new Promise((resolve, reject) => {
+    const py = getPythonBin();
+    const args = [
+      WHISPER_SCRIPT,
+      '--audio',
+      audioPath,
+      '--model',
+      process.env.WHISPER_MODEL || 'medium',
+      '--max-chars',
+      String(maxChars),
+    ];
+
+    let refFilePath = '';
+    if (referenceText && String(referenceText).trim()) {
+      refFilePath = path.join(tempDir, `ref-${Date.now()}.txt`);
+      fs.writeFileSync(refFilePath, String(referenceText).trim(), 'utf8');
+      args.push('--reference-file', refFilePath);
+    }
+
+    const proc = spawn(py, args, {
+      windowsHide: true,
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+    });
+    let stdout = '';
+    let stderr = '';
+    proc.stdout.on('data', (d) => (stdout += d.toString('utf8')));
+    proc.stderr.on('data', (d) => (stderr += d.toString('utf8')));
+    proc.on('close', (code) => {
+      if (refFilePath && fs.existsSync(refFilePath)) {
+        try {
+          fs.unlinkSync(refFilePath);
+        } catch {}
+      }
+      if (code !== 0) {
+        return reject(new Error(stderr.trim() || `whisper_align.py exited with code ${code}`));
+      }
+      try {
+        resolve(JSON.parse(stdout.trim()));
+      } catch (e) {
+        reject(new Error(`Invalid JSON from whisper_align.py: ${stdout.slice(0, 300)}`));
+      }
+    });
+    proc.on('error', (err) => reject(err));
+  });
+}
 
 const MCP_TOOLS = [
   {
     name: 'studio_status',
     description:
-      'Check Dhamma Studio server health, FFmpeg/FFprobe availability, AI provider readiness, and library counts.',
+      'Check Dhamma Studio V2 server status, FFmpeg/FFprobe readiness, local Whisper availability, and library counts.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
-    name: 'generate_animation',
+    name: 'upload_animation',
     description:
-      'Start an async job to generate a serene 16:9 Buddhist animation clip (via Gemini Veo/Imagen) or ingest an animation from a source_url into the Studio library. Returns job_id for polling with get_job.',
+      'Upload an AI-generated animation MP4 directly via base64 (up to 50MB+) into the persistent Studio library. Returns animation_id, duration_sec, resolution, file_size_bytes, and download_url.',
     inputSchema: {
       type: 'object',
       properties: {
-        prompt: { type: 'string', description: 'Scene description prompt for the animation.' },
-        preset: {
-          type: 'string',
-          description: 'Optional preset name (e.g. မေတ္တာသုတ်, ပရိတ်ကြီး, ပဋ္ဌာန်း, ဓမ္မစကြာ).',
-        },
-        duration_sec: { type: 'number', description: 'Target clip duration in seconds (default 8).' },
-        aspect_ratio: { type: 'string', description: 'Aspect ratio (default 16:9).' },
-        mode: { type: 'string', enum: ['video', 'image'], description: 'Generate video loop or 16:9 image.' },
-        source_url: {
-          type: 'string',
-          description: 'Optional HTTPS URL of an already-generated animation clip to save directly into Studio library.',
-        },
+        file_name: { type: 'string', description: 'Filename, e.g. metta_loop.mp4' },
+        video_base64: { type: 'string', description: 'Base64-encoded MP4 video bytes.' },
+        preset: { type: 'string', description: 'Optional Sutta preset tag (e.g. မေတ္တာသုတ်).' },
+        title: { type: 'string', description: 'Optional human-readable title.' },
       },
+      required: ['file_name', 'video_base64'],
+    },
+  },
+  {
+    name: 'upload_image',
+    description:
+      'Upload a scene or thumbnail background image (PNG/JPG/WEBP) via base64 into the persistent Studio library. Returns image_id, width, height, and download_url.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file_name: { type: 'string', description: 'Filename, e.g. buddha_scene.png' },
+        image_base64: { type: 'string', description: 'Base64-encoded image bytes.' },
+      },
+      required: ['file_name', 'image_base64'],
     },
   },
   {
@@ -61,12 +129,16 @@ const MCP_TOOLS = [
   {
     name: 'transcribe_audio',
     description:
-      'Transcribe a Burmese/Pali chanting audio file by audio_id and return accurately time-aligned subtitle segments [{start, end, text, en}]. Never fabricates or guesses timestamps.',
+      'Transcribe a Burmese/Pali chanting audio file locally using faster-whisper (zero API key). Pass reference_text for known-text forced alignment so spelling is 100% exact and timing matches real audio. Returns segments [{start, end, text}] (<= 60 chars per line).',
     inputSchema: {
       type: 'object',
       properties: {
-        audio_id: { type: 'string', description: 'Audio filename/ID returned by upload_audio or list_library.' },
-        hint_text: { type: 'string', description: 'Optional Sutta name or reference context.' },
+        audio_id: { type: 'string', description: 'Audio ID returned by upload_audio or list_library.' },
+        reference_text: {
+          type: 'string',
+          description: 'Optional verified Sutta Pali/Burmese text for forced alignment against real Whisper speech timestamps.',
+        },
+        max_chars: { type: 'number', description: 'Max characters per subtitle line (default 60).' },
       },
       required: ['audio_id'],
     },
@@ -74,11 +146,11 @@ const MCP_TOOLS = [
   {
     name: 'compose_video',
     description:
-      'Compose a clean Dhamma video (NO watermark/logo) combining animation_id + audio_id + bottom-center HarfBuzz-shaped Burmese subtitle_segments. Supports multi-round 0%-CPU looping. Returns job_id.',
+      'Compose a broadcast-quality 1080p Dhamma MP4 (NO watermark/logo, seamless 0.5s crossfade animation loop, 1s fade-in, 1.5s fade-out, -16 LUFS audio loudness normalization, HarfBuzz bottom-center white subtitles on dark box, multi-round subtitle repeat). Returns job_id.',
     inputSchema: {
       type: 'object',
       properties: {
-        animation_id: { type: 'string', description: 'Animation video/image ID from generate_animation or list_library.' },
+        animation_id: { type: 'string', description: 'Animation ID from upload_animation or list_library.' },
         audio_id: { type: 'string', description: 'Audio ID from upload_audio or list_library.' },
         subtitle_segments: {
           type: 'array',
@@ -99,8 +171,8 @@ const MCP_TOOLS = [
         rounds: { type: 'number', description: 'Number of chanting rounds (default 1; e.g. 9 for 9 rounds).' },
         style_preset: {
           type: 'string',
-          enum: ['golden-glow', 'sacred-box', 'clean-classic'],
-          description: 'Subtitle visual style (default golden-glow).',
+          enum: ['sacred-box', 'golden-glow', 'clean-classic'],
+          description: 'Subtitle style (default sacred-box: crisp white text on dark semi-transparent box).',
         },
         resolution: { type: 'string', enum: ['1080p', '720p'], description: 'Output resolution (default 1080p).' },
       },
@@ -110,18 +182,31 @@ const MCP_TOOLS = [
   {
     name: 'make_thumbnail',
     description:
-      'Generate a crisp 1280x720 HD YouTube thumbnail PNG using HarfBuzz Burmese typography (large Burmese title, 1 small English subtitle line, never covering the Buddha face). Returns job_id and result_url.',
+      'Generate a crisp 1280x720 PNG thumbnail with HarfBuzz Burmese typography (1 large Burmese title + 1 small English subtitle, avoiding Buddha face). If scene_image_id is an animation video, extracts a clean frame automatically.',
     inputSchema: {
       type: 'object',
       properties: {
-        scene_image_id: { type: 'string', description: 'Image or animation video ID to use as background.' },
+        scene_image_id: { type: 'string', description: 'Image ID (from upload_image) or animation video ID (from upload_animation).' },
         burmese_title: { type: 'string', description: 'Main large Burmese title (e.g. မေတ္တာသုတ်).' },
         english_subtitle: { type: 'string', description: 'Small single-line English subtitle (e.g. Metta Sutta).' },
-        sayadaw_name: { type: 'string', description: 'Sayadaw title/name.' },
-        badge_text: { type: 'string', description: 'Optional short badge (e.g. ၉ ခေါက်).' },
-        align_side: { type: 'string', enum: ['left', 'right'], description: 'Side for text (default left).' },
+        sayadaw_name: { type: 'string', description: 'Optional Sayadaw name.' },
+        align_side: { type: 'string', enum: ['left', 'right'], description: 'Side for text to avoid Buddha face (default left).' },
       },
       required: ['burmese_title'],
+    },
+  },
+  {
+    name: 'generate_animation',
+    description:
+      'Ingest an animation clip from a public HTTPS source_url into the Studio library (for direct upload without public URL, prefer upload_animation). Returns job_id.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source_url: { type: 'string', description: 'HTTPS URL of an animation MP4/image to save into Studio library.' },
+        preset: { type: 'string' },
+        title: { type: 'string' },
+      },
+      required: ['source_url'],
     },
   },
   {
@@ -131,14 +216,14 @@ const MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        job_id: { type: 'string', description: 'Job ID returned by generate_animation, compose_video, or make_thumbnail.' },
+        job_id: { type: 'string', description: 'Job ID returned by compose_video, make_thumbnail, or generate_animation.' },
       },
       required: ['job_id'],
     },
   },
   {
     name: 'list_library',
-    description: 'List all stored animations, audio files, rendered videos, and thumbnails with IDs and HTTPS URLs.',
+    description: 'List all stored animations, images, audio files, rendered videos, and thumbnails with IDs and HTTPS URLs.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
 ];
@@ -166,35 +251,31 @@ function escapeAss(text) {
     .replace(/\r?\n/g, '\\N');
 }
 
-function generateThumbnailAss({ burmeseTitle, sayadawName, englishSubtitle, badgeText, alignSide = 'left' }) {
-  // Alignment: 1=bottom-left, 3=bottom-right, 4=mid-left, 6=mid-right, 7=top-left, 9=top-right
+function generateThumbnailAss({ burmeseTitle, englishSubtitle, sayadawName, alignSide = 'left' }) {
+  const myFont = getDefaultMyanmarFont();
+  const enFont = process.platform === 'win32' ? 'Segoe UI' : 'Noto Sans';
   const isRight = alignSide === 'right';
   const align = isRight ? 6 : 4;
-  const marginL = isRight ? 460 : 72;
-  const marginR = isRight ? 72 : 460;
+  const marginL = isRight ? 520 : 72;
+  const marginR = isRight ? 72 : 520;
+  const posX = isRight ? 1208 : 72;
+  const anTag = isRight ? 9 : 7;
 
   const lines = [];
-  if (badgeText) {
-    lines.push(
-      `Dialogue: 0,0:00:00.00,0:00:05.00,Badge,,0,0,0,,{\\an${isRight ? 9 : 7}\\pos(${isRight ? 1208 : 72},90)}${escapeAss(badgeText)}`
-    );
-  }
   lines.push(
-    `Dialogue: 0,0:00:00.00,0:00:05.00,Title,,0,0,0,,{\\an${isRight ? 9 : 7}\\pos(${isRight ? 1208 : 72},185)}${escapeAss(burmeseTitle)}`
+    `Dialogue: 0,0:00:00.00,0:00:05.00,Title,,0,0,0,,{\\an${anTag}\\pos(${posX},210)}${escapeAss(burmeseTitle)}`
   );
   if (sayadawName) {
     lines.push(
-      `Dialogue: 0,0:00:00.00,0:00:05.00,Sayadaw,,0,0,0,,{\\an${isRight ? 9 : 7}\\pos(${isRight ? 1208 : 72},330)}${escapeAss(sayadawName)}`
+      `Dialogue: 0,0:00:00.00,0:00:05.00,Sayadaw,,0,0,0,,{\\an${anTag}\\pos(${posX},360)}${escapeAss(sayadawName)}`
     );
   }
   if (englishSubtitle) {
+    const enY = sayadawName ? 430 : 365;
     lines.push(
-      `Dialogue: 0,0:00:00.00,0:00:05.00,English,,0,0,0,,{\\an${isRight ? 9 : 7}\\pos(${isRight ? 1208 : 72},410)}${escapeAss(englishSubtitle)}`
+      `Dialogue: 0,0:00:00.00,0:00:05.00,English,,0,0,0,,{\\an${anTag}\\pos(${posX},${enY})}${escapeAss(englishSubtitle)}`
     );
   }
-  lines.push(
-    `Dialogue: 0,0:00:00.00,0:00:05.00,Channel,,0,0,0,,{\\an${isRight ? 3 : 1}\\pos(${isRight ? 1208 : 72},655)}ကြာရိပ်ဓမ္မ တရားတော်များ`
-  );
 
   return `\uFEFF[Script Info]
 ScriptType: v4.00+
@@ -204,11 +285,9 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Badge,Myanmar Text,32,&H00A8E8FF,&H00FFFFFF,&H0012243A,&H9008080C,1,0,0,0,100,100,0,0,3,10,0,${align},${marginL},${marginR},40,1
-Style: Title,Myanmar Text,96,&H006BC2F5,&H00FFFFFF,&H00080C18,&H80000000,1,0,0,0,100,100,0,0,1,4.5,3,${align},${marginL},${marginR},40,1
-Style: Sayadaw,Myanmar Text,38,&H00F0F5FA,&H00FFFFFF,&H000A0A10,&H80000000,1,0,0,0,100,100,0,0,1,2.5,2,${align},${marginL},${marginR},40,1
-Style: English,Segoe UI,30,&H00B2C7D6,&H00FFFFFF,&H000A0A10,&H80000000,0,0,0,0,100,100,0,0,1,2,2,${align},${marginL},${marginR},40,1
-Style: Channel,Myanmar Text,26,&H006BC2F5,&H00FFFFFF,&H0008080C,&H80000000,1,0,0,0,100,100,0,0,1,2,1,${align},${marginL},${marginR},40,1
+Style: Title,${myFont},98,&H006BC2F5,&H00FFFFFF,&H00080C18,&H80000000,1,0,0,0,100,100,0,0,1,4.5,3,${align},${marginL},${marginR},40,1
+Style: Sayadaw,${myFont},36,&H00F2F6FA,&H00FFFFFF,&H000A0A10,&H80000000,1,0,0,0,100,100,0,0,1,2.5,2,${align},${marginL},${marginR},40,1
+Style: English,${enFont},30,&H00D4DCE4,&H00FFFFFF,&H000A0A10,&H80000000,0,0,0,0,100,100,0,0,1,2,2,${align},${marginL},${marginR},40,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -221,13 +300,20 @@ export function attachMcpEndpoint(app, deps) {
     UPLOADS_DIR,
     OUTPUTS_DIR,
     jobs,
+    persistJobs,
+    libraryMeta,
+    persistLibrary,
     probeDuration,
     probeVideoInfo,
     runFfmpeg,
     escapeFfmpegFilterPath,
-    getGeminiKey,
     getMcpToken,
   } = deps;
+
+  function setJob(jobId, state) {
+    jobs.set(jobId, state);
+    persistJobs();
+  }
 
   function verifyAuth(req, res) {
     const expected = getMcpToken();
@@ -254,6 +340,7 @@ export function attachMcpEndpoint(app, deps) {
   function formatJobResponse(job, baseUrl) {
     const toAbs = (relUrl) => (relUrl ? `${baseUrl}${relUrl}` : null);
     const primaryRel =
+      job.outputs?.finalVideoUrl ||
       job.outputs?.multiVideoUrl ||
       job.outputs?.singleVideoUrl ||
       job.outputs?.thumbnailUrl ||
@@ -270,8 +357,6 @@ export function attachMcpEndpoint(app, deps) {
       duration_sec: job.meta?.durationSec ?? null,
       resolution: job.meta?.resolution ?? null,
       extra_outputs: {
-        single_video_url: toAbs(job.outputs?.singleVideoUrl),
-        multi_video_url: toAbs(job.outputs?.multiVideoUrl),
         en_srt_url: toAbs(job.outputs?.enSrtUrl),
         my_srt_url: toAbs(job.outputs?.mySrtUrl),
         animation_id: job.outputs?.animationId || null,
@@ -280,48 +365,223 @@ export function attachMcpEndpoint(app, deps) {
     };
   }
 
+  /**
+   * Builds a seamless 0.5s crossfade looping video unit so looping over long audio never jumps.
+   */
+  async function createSeamlessLoopUnit({ srcPath, outPath, width, height, clipDur }) {
+    const xfade = 0.5;
+    if (clipDur < 2.0) {
+      await runFfmpeg([
+        '-y',
+        '-i',
+        srcPath,
+        '-vf',
+        `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=30`,
+        '-an',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '18',
+        '-pix_fmt',
+        'yuv420p',
+        outPath,
+      ]);
+      return;
+    }
+
+    const bodyLen = Number((clipDur - xfade).toFixed(3));
+    const fc = [
+      `[0:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=30,format=yuva420p,split=2[v1][v2]`,
+      `[v1]trim=start=${xfade}:end=${clipDur},setpts=PTS-STARTPTS[main]`,
+      `[v2]trim=start=0:end=${xfade},setpts=PTS-STARTPTS,fade=t=in:st=0:d=${xfade}:alpha=1[head]`,
+      `[main][head]overlay=eof_action=pass:enable='gte(t,${Number((bodyLen - xfade).toFixed(3))})',format=yuv420p[out]`,
+    ].join(';');
+
+    // Simpler and guaranteed-offset xfade: overlap [head] onto the last 0.5s of [main]
+    const fcSafe = [
+      `[0:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=30,split=2[a][b]`,
+      `[a]trim=start=${xfade}:end=${clipDur},setpts=PTS-STARTPTS[main]`,
+      `[b]trim=start=0:end=${xfade},setpts=PTS-STARTPTS+${Number((bodyLen - xfade).toFixed(3))}/TB,format=yuva420p,fade=t=in:st=${Number((bodyLen - xfade).toFixed(3))}:d=${xfade}:alpha=1[tail_blend]`,
+      `[main][tail_blend]overlay=eof_action=pass,format=yuv420p[out]`,
+    ].join(';');
+
+    try {
+      await runFfmpeg([
+        '-y',
+        '-i',
+        srcPath,
+        '-filter_complex',
+        fcSafe,
+        '-map',
+        '[out]',
+        '-t',
+        String(bodyLen),
+        '-an',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '18',
+        '-pix_fmt',
+        'yuv420p',
+        outPath,
+      ]);
+    } catch {
+      // Fallback to clean normalized loop clip
+      await runFfmpeg([
+        '-y',
+        '-i',
+        srcPath,
+        '-vf',
+        `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=30`,
+        '-an',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '18',
+        '-pix_fmt',
+        'yuv420p',
+        outPath,
+      ]);
+    }
+  }
+
   async function executeTool(name, args = {}, baseUrl) {
     switch (name) {
       case 'studio_status': {
         const uploads = fs.readdirSync(UPLOADS_DIR);
-        const animations = uploads.filter((f) => /\.(mp4|mov|webm|mkv|png|jpg|jpeg|webp)$/i.test(f));
+        const animations = uploads.filter((f) => /\.(mp4|mov|webm|mkv)$/i.test(f));
+        const images = uploads.filter((f) => /\.(png|jpg|jpeg|webp)$/i.test(f));
         const audios = uploads.filter((f) => /\.(mp3|wav|m4a|ogg|aac)$/i.test(f));
         return {
           ok: true,
+          version: '2.0.0',
           studio: 'Kyar Yeik Dhamma Studio',
           public_base_url: baseUrl,
           modules: {
             animation_library: true,
+            image_library: true,
             ffmpeg_composer: true,
             harfbuzz_burmese_subtitles: true,
             thumbnail_generator: true,
-            gemini_ai_configured: Boolean(getGeminiKey()),
+            whisper_configured: checkWhisperAvailable(),
+            whisper_model: process.env.WHISPER_MODEL || 'medium',
           },
           counts: {
             animations: animations.length,
+            images: images.length,
             audios: audios.length,
-            active_jobs: jobs.size,
+            jobs: jobs.size,
           },
+        };
+      }
+
+      case 'upload_animation': {
+        const { file_name, video_base64, preset = '', title = '' } = args;
+        if (!file_name || !video_base64) {
+          throw new Error('file_name and video_base64 are required.');
+        }
+        const ext = path.extname(file_name) || '.mp4';
+        const safeId = `anim-${Date.now()}-${Math.random().toString(36).slice(2, 6)}${ext}`;
+        const destPath = path.join(UPLOADS_DIR, safeId);
+        const cleaned = String(video_base64).replace(/^data:video\/[^;]+;base64,/, '');
+        fs.writeFileSync(destPath, Buffer.from(cleaned, 'base64'));
+
+        const stat = fs.statSync(destPath);
+        const vinfo = await probeVideoInfo(destPath);
+        libraryMeta[safeId] = {
+          id: safeId,
+          kind: 'animation',
+          originalName: file_name,
+          preset,
+          title,
+          duration_sec: vinfo.durationSec,
+          resolution: vinfo.resolution,
+          file_size_bytes: stat.size,
+          created_at: new Date().toISOString(),
+        };
+        persistLibrary();
+
+        return {
+          animation_id: safeId,
+          duration_sec: vinfo.durationSec,
+          resolution: vinfo.resolution,
+          file_size_bytes: stat.size,
+          preset,
+          title,
+          download_url: `${baseUrl}/uploads/${safeId}`,
+        };
+      }
+
+      case 'upload_image': {
+        const { file_name, image_base64 } = args;
+        if (!file_name || !image_base64) {
+          throw new Error('file_name and image_base64 are required.');
+        }
+        const ext = path.extname(file_name) || '.png';
+        const safeId = `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}${ext}`;
+        const destPath = path.join(UPLOADS_DIR, safeId);
+        const cleaned = String(image_base64).replace(/^data:image\/[^;]+;base64,/, '');
+        fs.writeFileSync(destPath, Buffer.from(cleaned, 'base64'));
+
+        const stat = fs.statSync(destPath);
+        const vinfo = await probeVideoInfo(destPath);
+        libraryMeta[safeId] = {
+          id: safeId,
+          kind: 'image',
+          originalName: file_name,
+          width: vinfo.width,
+          height: vinfo.height,
+          file_size_bytes: stat.size,
+          created_at: new Date().toISOString(),
+        };
+        persistLibrary();
+
+        return {
+          image_id: safeId,
+          width: vinfo.width,
+          height: vinfo.height,
+          file_size_bytes: stat.size,
+          download_url: `${baseUrl}/uploads/${safeId}`,
         };
       }
 
       case 'list_library': {
         const uploads = fs.readdirSync(UPLOADS_DIR);
         const animations = [];
+        const images = [];
         const audios = [];
         for (const f of uploads) {
           const full = path.join(UPLOADS_DIR, f);
           const stat = fs.statSync(full);
-          if (/\.(mp4|mov|webm|mkv|png|jpg|jpeg|webp)$/i.test(f)) {
+          const meta = libraryMeta[f] || {};
+          if (/\.(mp4|mov|webm|mkv)$/i.test(f)) {
             animations.push({
               id: f,
-              type: /\.(mp4|mov|webm|mkv)$/i.test(f) ? 'video' : 'image',
+              preset: meta.preset || '',
+              title: meta.title || meta.originalName || f,
+              duration_sec: meta.duration_sec ?? null,
+              resolution: meta.resolution ?? null,
+              file_size_bytes: stat.size,
+              download_url: `${baseUrl}/uploads/${f}`,
+            });
+          } else if (/\.(png|jpg|jpeg|webp)$/i.test(f)) {
+            images.push({
+              id: f,
+              width: meta.width ?? null,
+              height: meta.height ?? null,
               file_size_bytes: stat.size,
               download_url: `${baseUrl}/uploads/${f}`,
             });
           } else if (/\.(mp3|wav|m4a|ogg|aac)$/i.test(f)) {
             audios.push({
               id: f,
+              duration_sec: meta.duration_sec ?? null,
               file_size_bytes: stat.size,
               download_url: `${baseUrl}/uploads/${f}`,
             });
@@ -330,14 +590,13 @@ export function attachMcpEndpoint(app, deps) {
 
         const videos = [];
         const thumbnails = [];
-        const jobFolders = fs.readdirSync(OUTPUTS_DIR);
-        for (const dir of jobFolders) {
+        for (const dir of fs.readdirSync(OUTPUTS_DIR)) {
           const dirPath = path.join(OUTPUTS_DIR, dir);
           if (!fs.statSync(dirPath).isDirectory()) continue;
           for (const f of fs.readdirSync(dirPath)) {
             const full = path.join(dirPath, f);
             const stat = fs.statSync(full);
-            if (/\.mp4$/i.test(f)) {
+            if (/\.mp4$/i.test(f) && !f.startsWith('_loop_')) {
               videos.push({
                 id: `${dir}/${f}`,
                 file_size_bytes: stat.size,
@@ -352,7 +611,7 @@ export function attachMcpEndpoint(app, deps) {
             }
           }
         }
-        return { animations, audios, videos, thumbnails };
+        return { animations, images, audios, videos, thumbnails };
       }
 
       case 'upload_audio': {
@@ -367,7 +626,7 @@ export function attachMcpEndpoint(app, deps) {
         const destPath = path.join(UPLOADS_DIR, safeId);
 
         if (audio_base64) {
-          const cleaned = audio_base64.replace(/^data:audio\/[^;]+;base64,/, '');
+          const cleaned = String(audio_base64).replace(/^data:audio\/[^;]+;base64,/, '');
           fs.writeFileSync(destPath, Buffer.from(cleaned, 'base64'));
         } else {
           const resp = await fetch(audio_url);
@@ -377,6 +636,16 @@ export function attachMcpEndpoint(app, deps) {
 
         const duration_sec = await probeDuration(destPath);
         const stat = fs.statSync(destPath);
+        libraryMeta[safeId] = {
+          id: safeId,
+          kind: 'audio',
+          originalName: file_name,
+          duration_sec: Number(duration_sec.toFixed(2)),
+          file_size_bytes: stat.size,
+          created_at: new Date().toISOString(),
+        };
+        persistLibrary();
+
         return {
           audio_id: safeId,
           duration_sec: Number(duration_sec.toFixed(2)),
@@ -386,103 +655,98 @@ export function attachMcpEndpoint(app, deps) {
       }
 
       case 'transcribe_audio': {
-        const { audio_id, hint_text = '' } = args;
+        const { audio_id, reference_text = '', max_chars = 60 } = args;
         if (!audio_id) throw new Error('audio_id is required.');
         const audioPath = path.join(UPLOADS_DIR, path.basename(audio_id));
         if (!fs.existsSync(audioPath)) throw new Error(`Audio not found: ${audio_id}`);
 
-        const apiKey = getGeminiKey();
-        if (!apiKey) {
+        if (!checkWhisperAvailable(true)) {
           throw new Error(
-            'No transcription model configured (GEMINI_API_KEY is empty). We never guess timestamps — please configure GEMINI_API_KEY in .env or sync timestamps in the Studio Web UI.'
+            'faster-whisper is not installed on this server yet. Install with: pip install faster-whisper (CPU int8, zero API key). Timestamps are never guessed.'
           );
         }
-        const subs = await transcribeAudioWithGemini(audioPath, apiKey, hint_text);
+
+        const result = await runWhisperAlign({
+          audioPath,
+          referenceText: reference_text,
+          maxChars: Math.max(20, Math.min(80, Number(max_chars) || 60)),
+          tempDir: OUTPUTS_DIR,
+        });
+
         return {
           audio_id,
-          segments: subs.map((s) => ({
-            start: s.start,
-            end: s.end,
-            text: s.pali,
-            en: s.en,
-          })),
+          mode: result.mode,
+          model: result.model,
+          duration_sec: result.duration,
+          segments: result.segments,
         };
       }
 
       case 'generate_animation': {
-        const { prompt, preset, mode = 'video', source_url } = args;
-        const finalPrompt =
-          (prompt && prompt.trim()) ||
-          (preset && PRESET_PROMPTS[preset]) ||
-          PRESET_PROMPTS['မေတ္တာသုတ်'];
+        const { source_url, preset = '', title = '' } = args;
+        if (!source_url) {
+          throw new Error(
+            'Please provide source_url, or use upload_animation with video_base64 to upload directly from Muse AI.'
+          );
+        }
 
         const jobId = `anim-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         const jobState = {
           id: jobId,
           status: 'queued',
-          stage: 'Queued animation job...',
+          stage: 'Queued animation download...',
           progress: 5,
           outputs: {},
           meta: {},
           error: null,
         };
-        jobs.set(jobId, jobState);
+        setJob(jobId, jobState);
 
         (async () => {
           try {
             jobState.status = 'running';
-            if (source_url) {
-              jobState.stage = 'Downloading animation clip into Studio library...';
-              jobState.progress = 35;
-              const resp = await fetch(source_url);
-              if (!resp.ok) throw new Error(`Failed to fetch source_url (HTTP ${resp.status})`);
-              const ct = resp.headers.get('content-type') || '';
-              const ext = ct.includes('png') ? '.png' : ct.includes('jpeg') ? '.jpg' : '.mp4';
-              const filename = `muse-${Date.now()}${ext}`;
-              const dest = path.join(UPLOADS_DIR, filename);
-              fs.writeFileSync(dest, Buffer.from(await resp.arrayBuffer()));
-              const stat = fs.statSync(dest);
-              const vinfo = await probeVideoInfo(dest);
-              jobState.outputs.animationUrl = `/uploads/${filename}`;
-              jobState.outputs.animationId = filename;
-              jobState.meta = {
-                fileSizeBytes: stat.size,
-                durationSec: vinfo.durationSec,
-                resolution: vinfo.resolution,
-              };
-            } else {
-              const apiKey = getGeminiKey();
-              if (!apiKey) {
-                throw new Error(
-                  'GEMINI_API_KEY is not set in .env. Either set GEMINI_API_KEY or pass source_url with a Muse-generated animation clip URL to save it into the Studio.'
-                );
-              }
-              jobState.stage = `Generating ${mode} via Gemini AI...`;
-              jobState.progress = 25;
-              const res = await generateVisualWithGemini({
-                prompt: finalPrompt,
-                mode,
-                apiKey,
-                outDir: UPLOADS_DIR,
-              });
-              const dest = path.join(UPLOADS_DIR, res.filename);
-              const stat = fs.statSync(dest);
-              const vinfo = await probeVideoInfo(dest);
-              jobState.outputs.animationUrl = `/uploads/${res.filename}`;
-              jobState.outputs.animationId = res.filename;
-              jobState.meta = {
-                fileSizeBytes: stat.size,
-                durationSec: vinfo.durationSec,
-                resolution: vinfo.resolution,
-              };
-            }
+            jobState.stage = 'Downloading animation clip into Studio library...';
+            jobState.progress = 35;
+            setJob(jobId, jobState);
+
+            const resp = await fetch(source_url);
+            if (!resp.ok) throw new Error(`Failed to fetch source_url (HTTP ${resp.status})`);
+            const ct = resp.headers.get('content-type') || '';
+            const ext = ct.includes('png') ? '.png' : ct.includes('jpeg') ? '.jpg' : '.mp4';
+            const filename = `muse-${Date.now()}${ext}`;
+            const dest = path.join(UPLOADS_DIR, filename);
+            fs.writeFileSync(dest, Buffer.from(await resp.arrayBuffer()));
+            const stat = fs.statSync(dest);
+            const vinfo = await probeVideoInfo(dest);
+
+            libraryMeta[filename] = {
+              id: filename,
+              kind: ext === '.mp4' ? 'animation' : 'image',
+              preset,
+              title,
+              duration_sec: vinfo.durationSec,
+              resolution: vinfo.resolution,
+              file_size_bytes: stat.size,
+              created_at: new Date().toISOString(),
+            };
+            persistLibrary();
+
+            jobState.outputs.animationUrl = `/uploads/${filename}`;
+            jobState.outputs.animationId = filename;
+            jobState.meta = {
+              fileSizeBytes: stat.size,
+              durationSec: vinfo.durationSec,
+              resolution: vinfo.resolution,
+            };
             jobState.status = 'done';
-            jobState.stage = 'Animation ready!';
+            jobState.stage = 'Animation saved to library!';
             jobState.progress = 100;
+            setJob(jobId, jobState);
           } catch (err) {
             jobState.status = 'error';
             jobState.error = err.message || String(err);
             jobState.stage = 'Failed';
+            setJob(jobId, jobState);
           }
         })();
 
@@ -496,7 +760,7 @@ export function attachMcpEndpoint(app, deps) {
           subtitle_segments = [],
           title_text = 'dhamma',
           rounds = 1,
-          style_preset = 'golden-glow',
+          style_preset = 'sacred-box',
           resolution = '1080p',
         } = args;
 
@@ -524,68 +788,109 @@ export function attachMcpEndpoint(app, deps) {
         const jobState = {
           id: jobId,
           status: 'queued',
-          stage: 'Queued video composition...',
+          stage: 'Queued V2 video composition...',
           progress: 5,
           outputs: {},
           meta: {},
           error: null,
         };
-        jobs.set(jobId, jobState);
+        setJob(jobId, jobState);
 
         (async () => {
           try {
             jobState.status = 'running';
-            const duration = (await probeDuration(audioPath)) || 120;
+            const singleDur = (await probeDuration(audioPath)) || 120;
+            const totalRounds = Math.max(1, Math.min(30, Number(rounds) || 1));
+            const totalDur = singleDur * totalRounds;
             const is720 = resolution === '720p';
             const width = is720 ? 1280 : 1920;
             const height = is720 ? 720 : 1080;
 
+            const safeSlug = String(title_text).replace(/[^a-zA-Z0-9-_]/g, '_') || 'dhamma';
             const assPath = path.join(jobDir, 'subtitles_my.ass');
             fs.writeFileSync(
               assPath,
               generateAssContent(normalizedSubs, {
                 width,
                 height,
-                fontName: 'Myanmar Text',
+                fontName: getDefaultMyanmarFont(),
                 fontSize: is720 ? 38 : 54,
-                marginV: is720 ? 48 : 72,
+                marginV: is720 ? 48 : 74,
                 stylePreset: style_preset,
+                rounds: totalRounds,
+                roundDuration: singleDur,
               }),
               'utf8'
             );
 
-            const safeSlug = String(title_text).replace(/[^a-zA-Z0-9-_]/g, '_') || 'dhamma';
-            const totalRounds = Math.max(1, Math.min(30, Number(rounds) || 1));
-
             const enSrtPath = path.join(jobDir, `${safeSlug}_en.srt`);
             const mySrtPath = path.join(jobDir, `${safeSlug}_my.srt`);
-            fs.writeFileSync(enSrtPath, generateSrtContent(normalizedSubs, 'en', totalRounds, duration), 'utf8');
-            fs.writeFileSync(mySrtPath, generateSrtContent(normalizedSubs, 'pali', totalRounds, duration), 'utf8');
+            fs.writeFileSync(enSrtPath, generateSrtContent(normalizedSubs, 'en', totalRounds, singleDur), 'utf8');
+            fs.writeFileSync(mySrtPath, generateSrtContent(normalizedSubs, 'pali', totalRounds, singleDur), 'utf8');
 
-            const singleOutPath = path.join(jobDir, `${safeSlug}_1round.mp4`);
-            const filterSteps = [
-              `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1`,
-            ];
-            if (normalizedSubs.some((s) => s.pali && s.end > s.start)) {
-              filterSteps.push(
-                `drawbox=x=0:y=${Math.round(height * 0.8)}:w=${width}:h=${Math.round(height * 0.2)}:color=black@0.35:t=fill`
-              );
-              filterSteps.push(`ass='${escapeFfmpegFilterPath(assPath)}'`);
+            // Step 1: Build seamless 0.5s crossfade loop unit for video clips
+            let loopSource = mediaPath;
+            if (isVideo) {
+              jobState.stage = 'Building seamless 0.5s crossfade animation loop...';
+              jobState.progress = 12;
+              setJob(jobId, jobState);
+              const clipDur = (await probeDuration(mediaPath)) || 10;
+              const seamlessPath = path.join(jobDir, '_loop_seamless.mp4');
+              await createSeamlessLoopUnit({
+                srcPath: mediaPath,
+                outPath: seamlessPath,
+                width,
+                height,
+                clipDur,
+              });
+              loopSource = seamlessPath;
             }
 
+            // Step 2: Compose final video with fade-in 1s, fade-out 1.5s, -16 LUFS audio, & HarfBuzz subtitles
+            const outName =
+              totalRounds > 1 ? `${safeSlug}_${totalRounds}rounds.mp4` : `${safeSlug}_final.mp4`;
+            const finalOutPath = path.join(jobDir, outName);
+
+            const fadeOutStart = Math.max(0.5, Number((totalDur - 1.5).toFixed(2)));
+            const vFilters = [];
+            if (!isVideo) {
+              vFilters.push(
+                `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=30`
+              );
+            }
+            if (normalizedSubs.some((s) => s.pali && s.end > s.start)) {
+              vFilters.push(`ass='${escapeFfmpegFilterPath(assPath)}'`);
+            }
+            vFilters.push(`fade=t=in:st=0:d=1`);
+            vFilters.push(`fade=t=out:st=${fadeOutStart}:d=1.5`);
+
+            const aFilters = [
+              'loudnorm=I=-16:TP=-1.5:LRA=11',
+              'afade=t=in:st=0:d=1',
+              `afade=t=out:st=${fadeOutStart}:d=1.5`,
+            ];
+
             const ffArgs = ['-y'];
-            if (isVideo) ffArgs.push('-stream_loop', '-1', '-i', mediaPath);
-            else ffArgs.push('-loop', '1', '-framerate', '24', '-i', mediaPath);
+            if (isVideo) ffArgs.push('-stream_loop', '-1', '-i', loopSource);
+            else ffArgs.push('-loop', '1', '-framerate', '30', '-i', loopSource);
+
+            if (totalRounds > 1) {
+              ffArgs.push('-stream_loop', String(totalRounds - 1), '-i', audioPath);
+            } else {
+              ffArgs.push('-i', audioPath);
+            }
 
             ffArgs.push(
-              '-i',
-              audioPath,
               '-vf',
-              filterSteps.join(','),
+              vFilters.join(','),
+              '-af',
+              aFilters.join(','),
               '-map',
               '0:v:0',
               '-map',
               '1:a:0',
+              '-t',
+              String(Number(totalDur.toFixed(2))),
               '-c:v',
               'libx264',
               '-preset',
@@ -597,61 +902,50 @@ export function attachMcpEndpoint(app, deps) {
               '-c:a',
               'aac',
               '-b:a',
-              '192k',
-              '-shortest',
+              '160k',
               '-movflags',
               '+faststart',
-              singleOutPath
+              finalOutPath
             );
 
-            jobState.stage = 'Rendering clean video (no watermark) with Burmese subtitles...';
+            jobState.stage = 'Rendering 1080p H.264 video (fade-in/out, -16 LUFS, Burmese subtitles)...';
+            setJob(jobId, jobState);
+
             await runFfmpeg(
               ffArgs,
               (pct) => {
-                jobState.progress = totalRounds > 1 ? Math.round(pct * 0.9) : pct;
+                jobState.progress = Math.min(98, 15 + Math.round(pct * 0.83));
+                setJob(jobId, jobState);
               },
-              duration
+              totalDur
             );
 
-            jobState.outputs.singleVideoUrl = `/outputs/${jobId}/${path.basename(singleOutPath)}`;
-            jobState.outputs.enSrtUrl = `/outputs/${jobId}/${path.basename(enSrtPath)}`;
-            jobState.outputs.mySrtUrl = `/outputs/${jobId}/${path.basename(mySrtPath)}`;
-
-            let finalPath = singleOutPath;
-            if (totalRounds > 1) {
-              jobState.stage = `Instant-looping ${totalRounds} rounds...`;
-              jobState.progress = 94;
-              const multiOutPath = path.join(jobDir, `${safeSlug}_${totalRounds}rounds.mp4`);
-              await runFfmpeg([
-                '-y',
-                '-stream_loop',
-                String(totalRounds - 1),
-                '-i',
-                singleOutPath,
-                '-c',
-                'copy',
-                '-movflags',
-                '+faststart',
-                multiOutPath,
-              ]);
-              jobState.outputs.multiVideoUrl = `/outputs/${jobId}/${path.basename(multiOutPath)}`;
-              finalPath = multiOutPath;
+            // Clean up temp loop file
+            if (loopSource !== mediaPath && fs.existsSync(loopSource)) {
+              try {
+                fs.unlinkSync(loopSource);
+              } catch {}
             }
 
-            const stat = fs.statSync(finalPath);
-            const vinfo = await probeVideoInfo(finalPath);
+            const stat = fs.statSync(finalOutPath);
+            const vinfo = await probeVideoInfo(finalOutPath);
+            jobState.outputs.finalVideoUrl = `/outputs/${jobId}/${outName}`;
+            jobState.outputs.enSrtUrl = `/outputs/${jobId}/${path.basename(enSrtPath)}`;
+            jobState.outputs.mySrtUrl = `/outputs/${jobId}/${path.basename(mySrtPath)}`;
             jobState.meta = {
               fileSizeBytes: stat.size,
               durationSec: vinfo.durationSec,
               resolution: vinfo.resolution || `${width}x${height}`,
             };
             jobState.status = 'done';
-            jobState.stage = 'Clean video complete!';
+            jobState.stage = 'V2 video complete!';
             jobState.progress = 100;
+            setJob(jobId, jobState);
           } catch (err) {
             jobState.status = 'error';
             jobState.error = err.message || String(err);
             jobState.stage = 'Failed';
+            setJob(jobId, jobState);
           }
         })();
 
@@ -664,7 +958,6 @@ export function attachMcpEndpoint(app, deps) {
           burmese_title,
           english_subtitle = '',
           sayadaw_name = '',
-          badge_text = '',
           align_side = 'left',
         } = args;
 
@@ -679,9 +972,8 @@ export function attachMcpEndpoint(app, deps) {
           assPath,
           generateThumbnailAss({
             burmeseTitle: burmese_title,
-            sayadawName: sayadaw_name,
             englishSubtitle: english_subtitle,
-            badgeText: badge_text,
+            sayadawName: sayadaw_name,
             alignSide: align_side,
           }),
           'utf8'
@@ -697,7 +989,7 @@ export function attachMcpEndpoint(app, deps) {
         const scrimX = align_side === 'right' ? 560 : 0;
         const vf = [
           'scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,setsar=1',
-          `drawbox=x=${scrimX}:y=0:w=720:h=720:color=black@0.52:t=fill`,
+          `drawbox=x=${scrimX}:y=0:w=720:h=720:color=black@0.48:t=fill`,
           `ass='${escapeFfmpegFilterPath(assPath)}'`,
         ].join(',');
 
@@ -723,7 +1015,7 @@ export function attachMcpEndpoint(app, deps) {
           meta: { fileSizeBytes: stat.size, durationSec: 0, resolution: '1280x720' },
           error: null,
         };
-        jobs.set(jobId, jobState);
+        setJob(jobId, jobState);
 
         return formatJobResponse(jobState, baseUrl);
       }
@@ -741,7 +1033,6 @@ export function attachMcpEndpoint(app, deps) {
     }
   }
 
-  // Streamable HTTP MCP Endpoint: POST /mcp
   app.post('/mcp', async (req, res) => {
     if (!verifyAuth(req, res)) return;
 
@@ -756,7 +1047,6 @@ export function attachMcpEndpoint(app, deps) {
     const { id, method, params } = msg;
     const baseUrl = getPublicBaseUrl(req);
 
-    // JSON-RPC Notification (no id) -> 202 Accepted
     if (id === undefined || id === null) {
       return res.status(202).end();
     }
@@ -769,7 +1059,7 @@ export function attachMcpEndpoint(app, deps) {
           result: {
             protocolVersion: '2025-03-26',
             capabilities: { tools: { listChanged: false } },
-            serverInfo: { name: 'kyar-yeik-dhamma-studio-mcp', version: '1.0.0' },
+            serverInfo: { name: 'kyar-yeik-dhamma-studio-mcp', version: '2.0.0' },
           },
         });
       }

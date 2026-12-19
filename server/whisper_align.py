@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""
+Offline Burmese/Pali Audio Transcription & Known-Text Forced Alignment
+Uses faster-whisper (CPU int8) — zero API key required.
+Outputs JSON to stdout: { "segments": [{ "start": float, "end": float, "text": str }] }
+"""
+import argparse
+import json
+import os
+import re
+import sys
+
+
+def split_reference_lines(ref_text: str, max_chars: int = 60):
+    raw_lines = [l.strip() for l in re.split(r"[\r\n]+", ref_text) if l.strip()]
+    result = []
+    for line in raw_lines:
+        # First split by Myanmar sentence/clause punctuation if line is too long
+        if len(line) <= max_chars:
+            result.append(line)
+            continue
+        parts = re.split(r"(?<=[။၊])", line)
+        buf = ""
+        for p in parts:
+            p = p.strip()
+            if not p:
+                continue
+            if len(buf) + len(p) + (1 if buf else 0) <= max_chars:
+                buf = (buf + " " + p).strip() if buf else p
+            else:
+                if buf:
+                    result.append(buf)
+                # If a single clause still exceeds max_chars, wrap by spaces
+                if len(p) > max_chars:
+                    words = p.split(" ")
+                    wbuf = ""
+                    for w in words:
+                        if len(wbuf) + len(w) + (1 if wbuf else 0) <= max_chars:
+                            wbuf = (wbuf + " " + w).strip() if wbuf else w
+                        else:
+                            if wbuf:
+                                result.append(wbuf)
+                            wbuf = w
+                    buf = wbuf
+                else:
+                    buf = p
+        if buf:
+            result.append(buf)
+    return result
+
+
+def split_whisper_segment(seg_start: float, seg_end: float, text: str, max_chars: int = 60):
+    text = text.strip()
+    if not text:
+        return []
+    if len(text) <= max_chars:
+        return [{"start": round(seg_start, 2), "end": round(seg_end, 2), "text": text}]
+    lines = split_reference_lines(text, max_chars=max_chars)
+    total_len = sum(max(1, len(l)) for l in lines)
+    dur = max(0.2, seg_end - seg_start)
+    cur = seg_start
+    out = []
+    for idx, l in enumerate(lines):
+        share = dur * (max(1, len(l)) / total_len)
+        nxt = seg_end if idx == len(lines) - 1 else min(seg_end, cur + share)
+        out.append({"start": round(cur, 2), "end": round(max(cur + 0.2, nxt), 2), "text": l})
+        cur = nxt
+    return out
+
+
+def align_reference_to_speech(ref_lines, speech_spans):
+    """
+    Aligns known reference_text lines strictly onto real Whisper-detected speech spans
+    (using character weight across detected speech intervals, skipping silence gaps).
+    """
+    if not ref_lines or not speech_spans:
+        return []
+
+    # Merge tiny gaps (<0.25s) and compute total active speech time
+    merged = []
+    for s, e in sorted(speech_spans):
+        if e <= s:
+            continue
+        if merged and s - merged[-1][1] < 0.25:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+
+    if not merged:
+        return []
+
+    total_speech = sum(e - s for s, e in merged)
+    if total_speech <= 0.1:
+        return []
+
+    def speech_pos_to_time(pos_sec: float) -> float:
+        acc = 0.0
+        for s, e in merged:
+            span = e - s
+            if pos_sec <= acc + span:
+                return s + max(0.0, pos_sec - acc)
+            acc += span
+        return merged[-1][1]
+
+    # Weight each line by syllable/character count (excluding punctuation/spaces)
+    weights = [max(4, len(re.sub(r"[\s။၊.,!?]+", "", l))) for l in ref_lines]
+    total_w = sum(weights)
+
+    aligned = []
+    cum_w = 0
+    for idx, (line, w) in enumerate(zip(ref_lines, weights)):
+        start_pos = (cum_w / total_w) * total_speech
+        end_pos = ((cum_w + w) / total_w) * total_speech
+        st = speech_pos_to_time(start_pos)
+        en = speech_pos_to_time(end_pos)
+        if en <= st + 0.2:
+            en = st + 0.2
+        aligned.append({
+            "start": round(st, 2),
+            "end": round(en, 2),
+            "text": line,
+        })
+        cum_w += w
+
+    return aligned
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--audio", required=True)
+    parser.add_argument("--model", default=os.environ.get("WHISPER_MODEL", "medium"))
+    parser.add_argument("--reference-file", default="")
+    parser.add_argument("--max-chars", type=int, default=60)
+    args = parser.parse_args()
+
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        sys.stderr.write(
+            "faster-whisper is not installed. Install with: pip install faster-whisper\n"
+        )
+        sys.exit(2)
+
+    compute_type = os.environ.get("WHISPER_COMPUTE_TYPE", "int8")
+    device = os.environ.get("WHISPER_DEVICE", "cpu")
+    model = WhisperModel(args.model, device=device, compute_type=compute_type)
+
+    segments_gen, info = model.transcribe(
+        args.audio,
+        vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": 300},
+        word_timestamps=True,
+        beam_size=5,
+    )
+
+    raw_segments = list(segments_gen)
+
+    ref_text = ""
+    if args.reference_file and os.path.exists(args.reference_file):
+        with open(args.reference_file, "r", encoding="utf-8") as f:
+            ref_text = f.read().strip()
+
+    if ref_text:
+        ref_lines = split_reference_lines(ref_text, max_chars=args.max_chars)
+        # Collect exact word-level or segment-level speech intervals from Whisper
+        speech_spans = []
+        for seg in raw_segments:
+            if getattr(seg, "words", None):
+                for w in seg.words:
+                    if w.end > w.start:
+                        speech_spans.append((float(w.start), float(w.end)))
+            elif seg.end > seg.start:
+                speech_spans.append((float(seg.start), float(seg.end)))
+
+        if not speech_spans:
+            sys.stderr.write("No speech detected in audio by Whisper VAD.\n")
+            sys.exit(3)
+
+        out_segments = align_reference_to_speech(ref_lines, speech_spans)
+        mode = "forced-alignment"
+    else:
+        out_segments = []
+        for seg in raw_segments:
+            out_segments.extend(
+                split_whisper_segment(float(seg.start), float(seg.end), seg.text, max_chars=args.max_chars)
+            )
+        mode = "whisper-direct"
+
+    print(
+        json.dumps(
+            {
+                "mode": mode,
+                "model": args.model,
+                "language": getattr(info, "language", "my"),
+                "duration": round(float(getattr(info, "duration", 0.0)), 2),
+                "segments": out_segments,
+            },
+            ensure_ascii=False,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

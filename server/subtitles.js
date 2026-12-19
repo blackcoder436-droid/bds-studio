@@ -1,4 +1,8 @@
-// Utilities to generate animated ASS (for FFmpeg libass/HarfBuzz) and SRT (for YouTube CC)
+// V2 Animated ASS (FFmpeg libass/HarfBuzz) and SRT (YouTube CC) Generator
+
+export function getDefaultMyanmarFont() {
+  return process.platform === 'win32' ? 'Myanmar Text' : 'Padauk';
+}
 
 export function formatAssTime(sec) {
   const s = Math.max(0, Number(sec) || 0);
@@ -30,47 +34,43 @@ export function generateAssContent(subtitles, options = {}) {
   const {
     width = 1920,
     height = 1080,
-    fontName = 'Myanmar Text',
+    fontName = getDefaultMyanmarFont(),
     fontSize = 54,
-    marginV = 78,
-    stylePreset = 'golden-glow',
+    marginV = 74,
+    stylePreset = 'sacred-box',
+    rounds = 1,
+    roundDuration = 0,
   } = options;
 
-  // ASS colors are &HAABBGGRR
-  let primaryColour = '&H00D8F5FF'; // warm cream-gold
-  let outlineColour = '&H00121828'; // deep dark outline
-  let backColour = '&H88080A10'; // soft dark shadow/box
-  let borderStyle = 1;
-  let outline = 3.2;
-  let shadow = 2.2;
-  let fadeTag = '{\\fad(380,380)}';
+  // V2 Default: crisp white text on subtle semi-transparent dark box (bottom-center)
+  let primaryColour = '&H00FFFFFF';
+  let outlineColour = '&H96080A10';
+  let backColour = '&H96080A10';
+  let borderStyle = 3;
+  let outline = 16;
+  let shadow = 0;
+  let fadeTag = '{\\fad(300,300)}';
 
   if (stylePreset === 'golden-glow') {
-    primaryColour = '&H00C8EEFF'; // warm luminous gold-white
-    outlineColour = '&H00102448'; // warm dark bronze outline
+    primaryColour = '&H00C8EEFF';
+    outlineColour = '&H00102448';
     backColour = '&H90050508';
+    borderStyle = 1;
     outline = 3.5;
     shadow = 3;
-    fadeTag = '{\\fad(420,380)\\blur1.2}';
-  } else if (stylePreset === 'sacred-box') {
-    primaryColour = '&H00F0FAFF';
-    outlineColour = '&H8008080C';
-    backColour = '&H8008080C';
-    borderStyle = 3; // opaque rounded-like background box
-    outline = 16;
-    shadow = 0;
-    fadeTag = '{\\fad(320,320)}';
+    fadeTag = '{\\fad(360,340)\\blur1.0}';
   } else if (stylePreset === 'clean-classic') {
     primaryColour = '&H00FFFFFF';
     outlineColour = '&H00000000';
     backColour = '&H80000000';
+    borderStyle = 1;
     outline = 3;
     shadow = 2;
-    fadeTag = '{\\fad(280,280)}';
+    fadeTag = '{\\fad(260,260)}';
   }
 
   const header = `[Script Info]
-Title: Kyar Yeik Dhamma Studio Subtitles
+Title: Kyar Yeik Dhamma Studio Subtitles V2
 ScriptType: v4.00+
 PlayResX: ${width}
 PlayResY: ${height}
@@ -79,23 +79,27 @@ WrapStyle: 0
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Dhamma,${fontName},${fontSize},${primaryColour},&H0080D0FF,${outlineColour},${backColour},1,0,0,0,100,100,0,0,${borderStyle},${outline},${shadow},2,110,110,${marginV},1
+Style: Dhamma,${fontName},${fontSize},${primaryColour},&H0080D0FF,${outlineColour},${backColour},1,0,0,0,100,100,0,0,${borderStyle},${outline},${shadow},2,100,100,${marginV},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 `;
 
-  const events = (subtitles || [])
-    .filter((s) => s.pali && s.end > s.start)
-    .map((s) => {
-      const start = formatAssTime(s.start);
-      const end = formatAssTime(s.end);
-      const txt = escapeAssText(s.pali);
-      return `Dialogue: 0,${start},${end},Dhamma,,0,0,0,,${fadeTag}${txt}`;
-    })
-    .join('\n');
+  const totalRounds = Math.max(1, Number(rounds) || 1);
+  const events = [];
 
-  return `\uFEFF${header}${events}\n`;
+  for (let r = 0; r < totalRounds; r++) {
+    const offset = r * roundDuration;
+    for (const s of subtitles || []) {
+      const text = s.pali ?? s.text ?? '';
+      if (!text || s.end <= s.start) continue;
+      const start = formatAssTime(s.start + offset);
+      const end = formatAssTime(s.end + offset);
+      events.push(`Dialogue: 0,${start},${end},Dhamma,,0,0,0,,${fadeTag}${escapeAssText(text)}`);
+    }
+  }
+
+  return `\uFEFF${header}${events.join('\n')}\n`;
 }
 
 export function generateSrtContent(subtitles, field = 'en', rounds = 1, roundDuration = 0) {
@@ -106,10 +110,10 @@ export function generateSrtContent(subtitles, field = 'en', rounds = 1, roundDur
   for (let r = 0; r < totalRounds; r++) {
     const offset = r * roundDuration;
     for (const s of subtitles || []) {
-      const text = s[field];
+      const text = s[field] ?? (field === 'pali' ? s.text : '');
       if (!text || s.end <= s.start) continue;
       entries.push(
-        `${idx++}\n${formatSrtTime(s.start + offset)} --> ${formatSrtTime(s.end + offset)}\n${text.trim()}\n`
+        `${idx++}\n${formatSrtTime(s.start + offset)} --> ${formatSrtTime(s.end + offset)}\n${String(text).trim()}\n`
       );
     }
   }

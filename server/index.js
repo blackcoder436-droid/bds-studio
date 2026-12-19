@@ -7,9 +7,10 @@ import { fileURLToPath } from 'url';
 import { spawn } from 'child_process';
 import ffmpegPath from 'ffmpeg-static';
 import ffprobeStatic from 'ffprobe-static';
-import { generateAssContent, generateSrtContent } from './subtitles.js';
+import { generateAssContent, generateSrtContent, getDefaultMyanmarFont } from './subtitles.js';
 import { transcribeAudioWithGemini, generateVisualWithGemini } from './ai.js';
-import { attachMcpEndpoint } from './mcp.js';
+import { attachMcpEndpoint, checkWhisperAvailable } from './mcp.js';
+import { createDiskStore } from './store.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -32,11 +33,20 @@ if (fs.existsSync(ENV_PATH)) {
 
 const UPLOADS_DIR = path.join(ROOT_DIR, 'uploads');
 const OUTPUTS_DIR = path.join(ROOT_DIR, 'outputs');
+const DATA_DIR = path.join(ROOT_DIR, 'data');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const CONFIG_PATH = path.join(ROOT_DIR, '.studio-config.json');
 
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 fs.mkdirSync(OUTPUTS_DIR, { recursive: true });
+fs.mkdirSync(DATA_DIR, { recursive: true });
+
+const jobsStore = createDiskStore(path.join(DATA_DIR, 'jobs.json'), {});
+const libraryStore = createDiskStore(path.join(DATA_DIR, 'library.json'), {});
+const libraryMeta = libraryStore.read();
+function persistLibrary() {
+  libraryStore.write(libraryMeta);
+}
 
 function loadConfig() {
   try {
@@ -66,7 +76,7 @@ const app = express();
 const PORT = process.env.PORT || 3456;
 
 app.use(cors());
-app.use(express.json({ limit: '25mb' }));
+app.use(express.json({ limit: '120mb' }));
 app.use('/uploads', express.static(UPLOADS_DIR));
 app.use('/outputs', express.static(OUTPUTS_DIR));
 
@@ -80,7 +90,10 @@ const storage = multer.diskStorage({
 });
 
 const upload = multer({ storage, limits: { fileSize: 500 * 1024 * 1024 } });
-const jobs = new Map();
+const jobs = new Map(Object.entries(jobsStore.read()));
+function persistJobs() {
+  jobsStore.write(Object.fromEntries(jobs.entries()));
+}
 
 function probeDuration(filePath) {
   return new Promise((resolve) => {
@@ -124,12 +137,14 @@ function probeVideoInfo(filePath) {
         resolve({
           durationSec: Number.isFinite(dur) ? Number(dur.toFixed(2)) : 0,
           resolution: vStream ? `${vStream.width}x${vStream.height}` : null,
+          width: vStream?.width || null,
+          height: vStream?.height || null,
         });
       } catch {
-        resolve({ durationSec: 0, resolution: null });
+        resolve({ durationSec: 0, resolution: null, width: null, height: null });
       }
     });
-    proc.on('error', () => resolve({ durationSec: 0, resolution: null }));
+    proc.on('error', () => resolve({ durationSec: 0, resolution: null, width: null, height: null }));
   });
 }
 
@@ -167,9 +182,10 @@ function runFfmpeg(args, onProgress, durationSec) {
 app.get('/api/health', (_, res) => {
   res.json({
     ok: true,
+    version: '2.0.0',
     ffmpeg: Boolean(ffmpegPath),
     ffprobe: Boolean(ffprobeStatic?.path),
-    hasGeminiKey: Boolean(getGeminiKey()),
+    whisperConfigured: checkWhisperAvailable(),
   });
 });
 
@@ -580,11 +596,13 @@ attachMcpEndpoint(app, {
   UPLOADS_DIR,
   OUTPUTS_DIR,
   jobs,
+  persistJobs,
+  libraryMeta,
+  persistLibrary,
   probeDuration,
   probeVideoInfo,
   runFfmpeg,
   escapeFfmpegFilterPath,
-  getGeminiKey,
   getMcpToken,
 });
 
