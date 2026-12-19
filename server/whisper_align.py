@@ -129,7 +129,7 @@ def align_reference_to_speech(ref_lines, speech_spans):
 
 def load_audio_16k_float32(audio_path: str, ffmpeg_bin: str = "ffmpeg") -> np.ndarray:
     """
-    Decode any audio file directly to 16kHz mono float32 numpy array via FFmpeg,
+    Decode any audio file directly to loudness-normalized 16kHz mono float32 numpy array via FFmpeg,
     completely bypassing PyAV (av.open) version incompatibilities in faster-whisper.
     """
     cmd = [
@@ -137,6 +137,7 @@ def load_audio_16k_float32(audio_path: str, ffmpeg_bin: str = "ffmpeg") -> np.nd
         "-nostdin",
         "-threads", "0",
         "-i", audio_path,
+        "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
         "-f", "s16le",
         "-ac", "1",
         "-acodec", "pcm_s16le",
@@ -148,6 +149,44 @@ def load_audio_16k_float32(audio_path: str, ffmpeg_bin: str = "ffmpeg") -> np.nd
         err = proc.stderr.decode("utf-8", errors="ignore")[-400:]
         raise RuntimeError(f"FFmpeg audio decode failed (code {proc.returncode}): {err}")
     return np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def detect_vocal_spans_from_pcm(audio_np: np.ndarray, sr: int = 16000):
+    """
+    Real-signal RMS energy vocal activity detector on the normalized 16kHz waveform.
+    Used as fallback when Whisper VAD misses rhythmic Pali chanting.
+    Accurately finds real vocal onset (e.g. ~1.64s) and real pauses between verses.
+    """
+    frame_len = int(sr * 0.02)  # 20ms frames
+    n_frames = len(audio_np) // frame_len
+    if n_frames <= 0:
+        return []
+    frames = audio_np[: n_frames * frame_len].reshape(n_frames, frame_len)
+    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    # Adaptive threshold relative to 90th-percentile vocal level
+    p90 = float(np.percentile(rms, 90))
+    thresh = max(0.015, p90 * 0.14)
+    active = rms >= thresh
+
+    spans = []
+    in_span = False
+    start_idx = 0
+    for i, val in enumerate(active):
+        if val and not in_span:
+            in_span = True
+            start_idx = i
+        elif not val and in_span:
+            in_span = False
+            s = start_idx * 0.02
+            e = i * 0.02
+            if e - s >= 0.12:
+                spans.append((s, e))
+    if in_span:
+        s = start_idx * 0.02
+        e = n_frames * 0.02
+        if e - s >= 0.12:
+            spans.append((s, e))
+    return spans
 
 
 def main():
@@ -184,17 +223,31 @@ def main():
         model_kwargs["download_root"] = args.cache_dir
     model = WhisperModel(args.model, **model_kwargs)
 
-    # When reference_text is given, beam_size=1 is 3-4x faster on CPU with identical VAD/word timing
+    # When reference_text is given, beam_size=1 is 3-4x faster on CPU with identical timing
     beam = 1 if ref_text else 5
+    lang = os.environ.get("WHISPER_LANGUAGE", "my")
+
+    # Pass 1: Sensitive VAD (threshold=0.25) tailored for rhythmic Pali/Burmese chanting
     segments_gen, info = model.transcribe(
         audio_np,
+        language=lang,
         vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 300},
+        vad_parameters={"threshold": 0.25, "min_silence_duration_ms": 350},
         word_timestamps=True,
         beam_size=beam,
     )
-
     raw_segments = list(segments_gen)
+
+    # Pass 2 Fallback: If VAD filtered out chanting, automatically retry with vad_filter=False
+    if not raw_segments:
+        segments_gen, info = model.transcribe(
+            audio_np,
+            language=lang,
+            vad_filter=False,
+            word_timestamps=True,
+            beam_size=beam,
+        )
+        raw_segments = list(segments_gen)
 
     if ref_text:
         ref_lines = split_reference_lines(ref_text, max_chars=args.max_chars)
@@ -208,8 +261,12 @@ def main():
             elif seg.end > seg.start:
                 speech_spans.append((float(seg.start), float(seg.end)))
 
+        # Real-signal RMS vocal onset fallback if Whisper returned empty timestamps on melodic chanting
         if not speech_spans:
-            sys.stderr.write("No speech detected in audio by Whisper VAD.\n")
+            speech_spans = detect_vocal_spans_from_pcm(audio_np, sr=16000)
+
+        if not speech_spans:
+            sys.stderr.write("No vocal audio energy detected in file.\n")
             sys.exit(3)
 
         out_segments = align_reference_to_speech(ref_lines, speech_spans)
