@@ -5,3 +5,6 @@ outputs/
 data/
 .env
 .studio-config.json
+
+__pycache__/
+*.pyc

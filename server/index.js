@@ -11,6 +11,7 @@ import { generateAssContent, generateSrtContent, getDefaultMyanmarFont } from '.
 import { transcribeAudioWithGemini, generateVisualWithGemini } from './ai.js';
 import { attachMcpEndpoint, checkWhisperAvailable, runWhisperAlignForApi } from './mcp.js';
 import { createDiskStore } from './store.js';
+import { createProjectManager } from './projects.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -43,6 +44,7 @@ fs.mkdirSync(DATA_DIR, { recursive: true });
 
 const jobsStore = createDiskStore(path.join(DATA_DIR, 'jobs.json'), {});
 const libraryStore = createDiskStore(path.join(DATA_DIR, 'library.json'), {});
+const projectManager = createProjectManager(DATA_DIR);
 const libraryMeta = libraryStore.read();
 function persistLibrary() {
   libraryStore.write(libraryMeta);
@@ -327,6 +329,336 @@ app.post('/api/whisper/transcribe', async (req, res) => {
 app.get('/api/jobs', (_, res) => {
   const list = Array.from(jobs.values()).reverse().slice(0, 30);
   res.json({ jobs: list });
+});
+
+// ===== PROJECT MANAGER ENDPOINTS =====
+app.get('/api/projects', (_, res) => {
+  res.json({ projects: projectManager.list() });
+});
+
+app.post('/api/projects', (req, res) => {
+  const project = projectManager.create(req.body || {});
+  res.json({ project });
+});
+
+app.get('/api/projects/:id', (req, res) => {
+  const project = projectManager.get(req.params.id);
+  if (!project) return res.status(404).json({ error: 'Project not found' });
+  res.json({ project });
+});
+
+app.put('/api/projects/:id', (req, res) => {
+  const project = projectManager.update(req.params.id, req.body || {});
+  if (!project) return res.status(404).json({ error: 'Project not found' });
+  res.json({ project });
+});
+
+app.delete('/api/projects/:id', (req, res) => {
+  const ok = projectManager.remove(req.params.id);
+  if (!ok) return res.status(404).json({ error: 'Project not found' });
+  res.json({ ok: true });
+});
+
+// ===== IMPORT MEDIA / AUDIO DIRECTLY FROM URL =====
+app.post('/api/import/url', async (req, res) => {
+  const { url, kind = 'auto', fileName = '' } = req.body || {};
+  if (!url || !/^https?:\/\//i.test(String(url).trim())) {
+    return res.status(400).json({ error: 'Valid http/https URL is required.' });
+  }
+  try {
+    const resp = await fetch(String(url).trim());
+    if (!resp.ok) throw new Error(`Download failed (HTTP ${resp.status})`);
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    const urlPath = new URL(String(url).trim()).pathname;
+    let ext = path.extname(fileName || urlPath).toLowerCase();
+    if (!ext) {
+      if (ct.includes('audio/mpeg') || ct.includes('mp3')) ext = '.mp3';
+      else if (ct.includes('audio/wav')) ext = '.wav';
+      else if (ct.includes('audio/')) ext = '.m4a';
+      else if (ct.includes('video/')) ext = '.mp4';
+      else if (ct.includes('image/png')) ext = '.png';
+      else if (ct.includes('image/webp')) ext = '.webp';
+      else if (ct.includes('image/')) ext = '.jpg';
+      else ext = kind === 'audio' ? '.mp3' : '.mp4';
+    }
+    const isAudio = kind === 'audio' || /\.(mp3|wav|m4a|ogg|aac)$/i.test(ext);
+    const isVideo = /\.(mp4|mov|webm|mkv)$/i.test(ext);
+    const prefix = isAudio ? 'audio' : isVideo ? 'anim' : 'img';
+    const safeId = `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}${ext}`;
+    const dest = path.join(UPLOADS_DIR, safeId);
+    fs.writeFileSync(dest, Buffer.from(await resp.arrayBuffer()));
+
+    const stat = fs.statSync(dest);
+    const orig = fileName || path.basename(urlPath) || safeId;
+    if (isAudio) {
+      const duration = await probeDuration(dest);
+      libraryMeta[safeId] = {
+        id: safeId,
+        kind: 'audio',
+        originalName: orig,
+        duration_sec: Number(duration.toFixed(2)),
+        file_size_bytes: stat.size,
+        created_at: new Date().toISOString(),
+      };
+      persistLibrary();
+      return res.json({
+        filename: safeId,
+        originalName: orig,
+        url: `/uploads/${safeId}`,
+        mediaType: 'audio',
+        duration: Number(duration.toFixed(2)),
+        size: stat.size,
+      });
+    } else {
+      const vinfo = await probeVideoInfo(dest);
+      libraryMeta[safeId] = {
+        id: safeId,
+        kind: isVideo ? 'animation' : 'image',
+        originalName: orig,
+        duration_sec: vinfo.durationSec,
+        resolution: vinfo.resolution,
+        width: vinfo.width,
+        height: vinfo.height,
+        file_size_bytes: stat.size,
+        created_at: new Date().toISOString(),
+      };
+      persistLibrary();
+      return res.json({
+        filename: safeId,
+        originalName: orig,
+        url: `/uploads/${safeId}`,
+        mediaType: isVideo ? 'video' : 'image',
+        duration: vinfo.durationSec,
+        resolution: vinfo.resolution,
+        width: vinfo.width,
+        height: vinfo.height,
+        size: stat.size,
+      });
+    }
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
+});
+
+// ===== MULTI-TRACK CAPCUT-STYLE PROJECT RENDERER =====
+app.post('/api/projects/:id/render', async (req, res) => {
+  const project = projectManager.get(req.params.id);
+  if (!project) return res.status(404).json({ error: 'Project not found' });
+
+  const vClips = project.tracks?.video || [];
+  const aClips = project.tracks?.audio || [];
+  const tClips = project.tracks?.text || [];
+
+  if (vClips.length === 0) {
+    return res.status(400).json({ error: 'Add at least one video or image clip to track V1 before exporting.' });
+  }
+
+  const mainVideo = vClips[0];
+  const mediaPath = path.join(UPLOADS_DIR, path.basename(mainVideo.mediaId));
+  if (!fs.existsSync(mediaPath)) {
+    return res.status(404).json({ error: `Media file missing: ${mainVideo.mediaId}` });
+  }
+
+  const voiceClip = aClips.find((c) => c.track === 'A1') || aClips[0] || null;
+  const musicClip = aClips.find((c) => c.track === 'A2') || null;
+  const voicePath = voiceClip ? path.join(UPLOADS_DIR, path.basename(voiceClip.mediaId)) : null;
+  const musicPath = musicClip ? path.join(UPLOADS_DIR, path.basename(musicClip.mediaId)) : null;
+
+  const jobId = `export-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const jobDir = path.join(OUTPUTS_DIR, jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
+
+  const jobState = {
+    id: jobId,
+    projectId: project.id,
+    status: 'processing',
+    stage: 'Preparing multi-track timeline...',
+    progress: 5,
+    outputs: {},
+    meta: {},
+    error: null,
+  };
+  jobs.set(jobId, jobState);
+  persistJobs();
+  res.json({ jobId });
+
+  (async () => {
+    try {
+      const W = project.width || 1920;
+      const H = project.height || 1080;
+      const fps = project.fps || 30;
+      const isVideo = mainVideo.mediaType === 'video' || /\.(mp4|mov|webm|mkv)$/i.test(mainVideo.mediaId);
+
+      let singleAudioDur = 0;
+      if (voicePath && fs.existsSync(voicePath)) {
+        singleAudioDur = (await probeDuration(voicePath)) || voiceClip.duration || 30;
+      }
+      const rounds = Math.max(1, Math.min(30, Number(voiceClip?.rounds || 1)));
+      const clipDur = isVideo ? (await probeDuration(mediaPath)) || mainVideo.duration || 10 : mainVideo.duration || 15;
+      const totalDur = singleAudioDur > 0 ? singleAudioDur * rounds : Math.max(3, mainVideo.duration || clipDur);
+
+      const safeSlug = project.name.replace(/[^a-zA-Z0-9-_]/g, '_') || 'project';
+      const outName = `${safeSlug}_${W}x${H}.mp4`;
+      const outPath = path.join(jobDir, outName);
+
+      // Build ASS captions for text track
+      const hasText = tClips.some((t) => (t.text || t.pali) && t.end > t.start);
+      const assPath = path.join(jobDir, 'captions.ass');
+      if (hasText) {
+        const firstT = tClips[0] || {};
+        fs.writeFileSync(
+          assPath,
+          generateAssContent(
+            tClips.map((t) => ({ start: t.start, end: t.end, pali: t.text || t.pali, en: t.en || '' })),
+            {
+              width: W,
+              height: H,
+              fontName: getDefaultMyanmarFont(),
+              fontSize: Number(firstT.fontSize) || Math.round(H * 0.048),
+              marginV: Math.round(H * 0.07),
+              stylePreset: firstT.bgStyle || 'sacred-box',
+              rounds,
+              roundDuration: singleAudioDur || totalDur,
+            }
+          ),
+          'utf8'
+        );
+      }
+
+      // Build video filter chain (scale, speed, color eq, vignette, captions, fade in/out)
+      const vFilters = [
+        `scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},setsar=1,fps=${fps}`,
+      ];
+      const spd = Number(mainVideo.speed || 1);
+      if (isVideo && spd !== 1 && spd >= 0.5 && spd <= 2) {
+        vFilters.push(`setpts=${(1 / spd).toFixed(3)}*PTS`);
+      }
+      const br = Number(mainVideo.brightness || 0);
+      const ct = Number(mainVideo.contrast || 1);
+      const sat = Number(mainVideo.saturation || 1);
+      if (br !== 0 || ct !== 1 || sat !== 1) {
+        vFilters.push(`eq=brightness=${br.toFixed(2)}:contrast=${ct.toFixed(2)}:saturation=${sat.toFixed(2)}`);
+      }
+      if (mainVideo.vignette) {
+        vFilters.push('vignette=PI/5');
+      }
+      if (hasText) {
+        vFilters.push(`ass='${escapeFfmpegFilterPath(assPath)}'`);
+      }
+      const fadeIn = Number(project.exportSettings?.fadeInSec ?? 1.0);
+      const fadeOut = Number(project.exportSettings?.fadeOutSec ?? 1.5);
+      if (fadeIn > 0) vFilters.push(`fade=t=in:st=0:d=${fadeIn}`);
+      if (fadeOut > 0 && totalDur > fadeOut + 0.5) {
+        vFilters.push(`fade=t=out:st=${(totalDur - fadeOut).toFixed(2)}:d=${fadeOut}`);
+      }
+
+      const ffArgs = ['-y'];
+      if (isVideo) {
+        if (Number(mainVideo.trimStart || 0) > 0) ffArgs.push('-ss', String(mainVideo.trimStart));
+        ffArgs.push('-stream_loop', '-1', '-i', mediaPath);
+      } else {
+        ffArgs.push('-loop', '1', '-framerate', String(fps), '-i', mediaPath);
+      }
+
+      const hasVoice = Boolean(voicePath && fs.existsSync(voicePath));
+      const hasMusic = Boolean(musicPath && fs.existsSync(musicPath));
+
+      if (hasVoice) {
+        if (rounds > 1) ffArgs.push('-stream_loop', String(rounds - 1));
+        ffArgs.push('-i', voicePath);
+      }
+      if (hasMusic) {
+        ffArgs.push('-stream_loop', '-1', '-i', musicPath);
+      }
+
+      const filterParts = [`[0:v]${vFilters.join(',')}[vout]`];
+      let audioMap = null;
+
+      if (hasVoice && hasMusic) {
+        const vVol = Number(voiceClip?.volume ?? 1).toFixed(2);
+        const mVol = Number(musicClip?.volume ?? 0.25).toFixed(2);
+        const postA = [];
+        if (project.exportSettings?.normalizeAudio !== false) postA.push('loudnorm=I=-16:TP=-1.5:LRA=11');
+        if (fadeIn > 0) postA.push(`afade=t=in:st=0:d=${fadeIn}`);
+        if (fadeOut > 0 && totalDur > fadeOut + 0.5) postA.push(`afade=t=out:st=${(totalDur - fadeOut).toFixed(2)}:d=${fadeOut}`);
+        filterParts.push(`[1:a]volume=${vVol}[a1]`);
+        filterParts.push(`[2:a]volume=${mVol}[a2]`);
+        filterParts.push(`[a1][a2]amix=inputs=2:duration=first:dropout_transition=2${postA.length ? ',' + postA.join(',') : ''}[aout]`);
+        audioMap = '[aout]';
+      } else if (hasVoice) {
+        const vVol = Number(voiceClip?.volume ?? 1).toFixed(2);
+        const aChain = [`volume=${vVol}`];
+        if (project.exportSettings?.normalizeAudio !== false) aChain.push('loudnorm=I=-16:TP=-1.5:LRA=11');
+        if (fadeIn > 0) aChain.push(`afade=t=in:st=0:d=${fadeIn}`);
+        if (fadeOut > 0 && totalDur > fadeOut + 0.5) aChain.push(`afade=t=out:st=${(totalDur - fadeOut).toFixed(2)}:d=${fadeOut}`);
+        filterParts.push(`[1:a]${aChain.join(',')}[aout]`);
+        audioMap = '[aout]';
+      } else if (hasMusic) {
+        const mVol = Number(musicClip?.volume ?? 0.6).toFixed(2);
+        const aChain = [`volume=${mVol}`];
+        if (fadeIn > 0) aChain.push(`afade=t=in:st=0:d=${fadeIn}`);
+        if (fadeOut > 0 && totalDur > fadeOut + 0.5) aChain.push(`afade=t=out:st=${(totalDur - fadeOut).toFixed(2)}:d=${fadeOut}`);
+        filterParts.push(`[1:a]${aChain.join(',')}[aout]`);
+        audioMap = '[aout]';
+      }
+
+      ffArgs.push('-filter_complex', filterParts.join(';'), '-map', '[vout]');
+      if (audioMap) {
+        ffArgs.push('-map', audioMap, '-c:a', 'aac', '-b:a', '160k');
+      } else {
+        ffArgs.push('-an');
+      }
+
+      ffArgs.push(
+        '-t',
+        String(Number(totalDur.toFixed(2))),
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '20',
+        '-pix_fmt',
+        'yuv420p',
+        '-movflags',
+        '+faststart',
+        outPath
+      );
+
+      jobState.stage = `Exporting ${W}x${H} @ ${fps}fps MP4...`;
+      persistJobs();
+
+      await runFfmpeg(
+        ffArgs,
+        (pct) => {
+          jobState.progress = Math.min(99, Math.max(8, pct));
+          persistJobs();
+        },
+        totalDur
+      );
+
+      const stat = fs.statSync(outPath);
+      const vinfo = await probeVideoInfo(outPath);
+      jobState.status = 'done';
+      jobState.stage = 'Export Complete!';
+      jobState.progress = 100;
+      jobState.outputs = {
+        finalVideoUrl: `/outputs/${jobId}/${outName}`,
+        finalVideoRel: `${jobId}/${outName}`,
+      };
+      jobState.meta = {
+        fileSizeBytes: stat.size,
+        durationSec: vinfo.durationSec,
+        resolution: `${W}x${H}`,
+      };
+      persistJobs();
+    } catch (err) {
+      jobState.status = 'error';
+      jobState.error = err.message || String(err);
+      jobState.stage = 'Export Failed';
+      persistJobs();
+    }
+  })();
 });
 
 // List saved animations & images in uploads/
@@ -718,6 +1050,7 @@ attachMcpEndpoint(app, {
   persistJobs,
   libraryMeta,
   persistLibrary,
+  projectManager,
   probeDuration,
   probeVideoInfo,
   runFfmpeg,

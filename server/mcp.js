@@ -233,6 +233,38 @@ const MCP_TOOLS = [
     description: 'List all stored animations, images, audio files, rendered videos, and thumbnails with IDs and HTTPS URLs.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
+  {
+    name: 'list_projects',
+    description: 'List all Studio video editing projects (id, name, width, height, fps, track clip counts).',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'create_project',
+    description: 'Create a new CapCut-style video editing project with custom canvas dimensions (e.g. 1920x1080, 1080x1920, 1080x1080) and FPS.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Project name' },
+        width: { type: 'number', description: 'Canvas width in pixels (default 1920)' },
+        height: { type: 'number', description: 'Canvas height in pixels (default 1080)' },
+        fps: { type: 'number', description: 'Frame rate: 24, 30, or 60 (default 30)' },
+      },
+      required: ['name'],
+    },
+  },
+  {
+    name: 'add_media_to_project',
+    description: 'Add an uploaded video/image/audio asset directly onto a project timeline track (V1 video, A1 voice, or A2 music).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string', description: 'Target project ID from list_projects or create_project.' },
+        media_id: { type: 'string', description: 'Asset ID from upload_animation, upload_image, or upload_audio.' },
+        track: { type: 'string', enum: ['video', 'A1', 'A2'], description: 'Target timeline track (default video).' },
+      },
+      required: ['project_id', 'media_id'],
+    },
+  },
 ];
 
 function timingSafeMatch(a, b) {
@@ -310,6 +342,7 @@ export function attachMcpEndpoint(app, deps) {
     persistJobs,
     libraryMeta,
     persistLibrary,
+    projectManager,
     probeDuration,
     probeVideoInfo,
     runFfmpeg,
@@ -1033,6 +1066,80 @@ export function attachMcpEndpoint(app, deps) {
         const job = jobs.get(job_id);
         if (!job) throw new Error(`Job not found: ${job_id}`);
         return formatJobResponse(job, baseUrl);
+      }
+
+      case 'list_projects': {
+        return {
+          projects: projectManager.list().map((p) => ({
+            id: p.id,
+            name: p.name,
+            width: p.width,
+            height: p.height,
+            fps: p.fps,
+            video_clips: p.tracks?.video?.length || 0,
+            audio_clips: p.tracks?.audio?.length || 0,
+            text_clips: p.tracks?.text?.length || 0,
+          })),
+        };
+      }
+
+      case 'create_project': {
+        const p = projectManager.create({
+          name: args.name || 'Untitled Project',
+          width: args.width || 1920,
+          height: args.height || 1080,
+          fps: args.fps || 30,
+        });
+        return { project_id: p.id, name: p.name, width: p.width, height: p.height, fps: p.fps };
+      }
+
+      case 'add_media_to_project': {
+        const { project_id, media_id, track = 'video' } = args;
+        const proj = projectManager.get(project_id);
+        if (!proj) throw new Error(`Project not found: ${project_id}`);
+        const fullPath = path.join(UPLOADS_DIR, path.basename(media_id));
+        if (!fs.existsSync(fullPath)) throw new Error(`Media not found: ${media_id}`);
+
+        const meta = libraryMeta[media_id] || {};
+        const dur = meta.duration_sec || (await probeDuration(fullPath)) || 10;
+
+        if (track === 'A1' || track === 'A2') {
+          const clip = {
+            id: `ac-${Date.now()}`,
+            mediaId: media_id,
+            name: meta.originalName || media_id,
+            url: `/uploads/${media_id}`,
+            track,
+            start: 0,
+            duration: Number(dur.toFixed(2)),
+            volume: track === 'A2' ? 0.25 : 1.0,
+            rounds: 1,
+          };
+          const nextAudio = [...(proj.tracks.audio || []).filter((c) => c.track !== track), clip];
+          projectManager.update(project_id, { tracks: { audio: nextAudio } });
+          return { ok: true, project_id, track, clip };
+        } else {
+          const isVideo = /\.(mp4|mov|webm|mkv)$/i.test(media_id);
+          const clip = {
+            id: `vc-${Date.now()}`,
+            mediaId: media_id,
+            name: meta.title || meta.originalName || media_id,
+            url: `/uploads/${media_id}`,
+            mediaType: isVideo ? 'video' : 'image',
+            start: 0,
+            duration: Number(dur.toFixed(2)),
+            trimStart: 0,
+            speed: 1,
+            loop: true,
+            brightness: 0,
+            contrast: 1,
+            saturation: 1,
+            vignette: false,
+          };
+          const nextVideo = [...(proj.tracks.video || []), clip];
+          projectManager.update(project_id, { tracks: { video: nextVideo } });
+          return { ok: true, project_id, track: 'video', clip };
+        }
       }
 
       default:
