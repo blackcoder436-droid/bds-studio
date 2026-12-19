@@ -9,7 +9,7 @@ import ffmpegPath from 'ffmpeg-static';
 import ffprobeStatic from 'ffprobe-static';
 import { generateAssContent, generateSrtContent, getDefaultMyanmarFont } from './subtitles.js';
 import { transcribeAudioWithGemini, generateVisualWithGemini } from './ai.js';
-import { attachMcpEndpoint, checkWhisperAvailable } from './mcp.js';
+import { attachMcpEndpoint, checkWhisperAvailable, runWhisperAlignForApi } from './mcp.js';
 import { createDiskStore } from './store.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -208,6 +208,125 @@ app.post('/api/config', (req, res) => {
     hasGeminiKey: Boolean(key),
     maskedKey: key ? `${key.slice(0, 6)}...${key.slice(-4)}` : '',
   });
+});
+
+// Unified full library endpoint for Pro Studio Media Bin (includes Muse AI MCP uploads!)
+app.get('/api/library', (_, res) => {
+  try {
+    const uploads = fs.readdirSync(UPLOADS_DIR);
+    const animations = [];
+    const images = [];
+    const audios = [];
+    for (const f of uploads) {
+      const full = path.join(UPLOADS_DIR, f);
+      const stat = fs.statSync(full);
+      const meta = libraryMeta[f] || {};
+      if (/\.(mp4|mov|webm|mkv)$/i.test(f)) {
+        animations.push({
+          filename: f,
+          originalName: meta.title || meta.originalName || f,
+          preset: meta.preset || '',
+          url: `/uploads/${f}`,
+          mediaType: 'video',
+          duration: meta.duration_sec ?? 0,
+          resolution: meta.resolution || '',
+          size: stat.size,
+          createdAt: stat.mtimeMs,
+        });
+      } else if (/\.(png|jpg|jpeg|webp)$/i.test(f)) {
+        images.push({
+          filename: f,
+          originalName: meta.originalName || f,
+          url: `/uploads/${f}`,
+          mediaType: 'image',
+          width: meta.width || null,
+          height: meta.height || null,
+          size: stat.size,
+          createdAt: stat.mtimeMs,
+        });
+      } else if (/\.(mp3|wav|m4a|ogg|aac)$/i.test(f)) {
+        audios.push({
+          filename: f,
+          originalName: meta.originalName || f,
+          url: `/uploads/${f}`,
+          duration: meta.duration_sec ?? 0,
+          size: stat.size,
+          createdAt: stat.mtimeMs,
+        });
+      }
+    }
+    const videos = [];
+    const thumbnails = [];
+    for (const dir of fs.readdirSync(OUTPUTS_DIR)) {
+      const dirPath = path.join(OUTPUTS_DIR, dir);
+      if (!fs.statSync(dirPath).isDirectory()) continue;
+      for (const f of fs.readdirSync(dirPath)) {
+        const full = path.join(dirPath, f);
+        const stat = fs.statSync(full);
+        if (/\.mp4$/i.test(f) && !f.startsWith('_loop_')) {
+          videos.push({
+            id: `${dir}/${f}`,
+            name: f,
+            url: `/outputs/${dir}/${f}`,
+            relPath: `${dir}/${f}`,
+            size: stat.size,
+            createdAt: stat.mtimeMs,
+          });
+        } else if (/thumb.*\.png$/i.test(f)) {
+          thumbnails.push({
+            id: `${dir}/${f}`,
+            name: f,
+            url: `/outputs/${dir}/${f}`,
+            size: stat.size,
+            createdAt: stat.mtimeMs,
+          });
+        }
+      }
+    }
+    animations.sort((a, b) => b.createdAt - a.createdAt);
+    images.sort((a, b) => b.createdAt - a.createdAt);
+    audios.sort((a, b) => b.createdAt - a.createdAt);
+    videos.sort((a, b) => b.createdAt - a.createdAt);
+    thumbnails.sort((a, b) => b.createdAt - a.createdAt);
+    res.json({ animations, images, audios, videos, thumbnails });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Local faster-whisper transcription + forced alignment for Web UI (zero API key!)
+app.post('/api/whisper/transcribe', async (req, res) => {
+  const { audioFile, referenceText = '', maxChars = 60 } = req.body || {};
+  if (!audioFile) return res.status(400).json({ error: 'audioFile is required.' });
+  const audioPath = path.join(UPLOADS_DIR, path.basename(audioFile));
+  if (!fs.existsSync(audioPath)) return res.status(404).json({ error: 'Audio file not found.' });
+  try {
+    const result = await runWhisperAlignForApi({
+      audioPath,
+      referenceText,
+      maxChars,
+      tempDir: OUTPUTS_DIR,
+    });
+    res.json({
+      mode: result.mode,
+      model: result.model,
+      duration: result.duration,
+      subtitles: (result.segments || []).map((s, i) => ({
+        id: `wh-${Date.now()}-${i}`,
+        start: s.start,
+        end: s.end,
+        pali: s.text,
+        en: '',
+      })),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
+});
+
+app.get('/api/jobs', (_, res) => {
+  const list = Array.from(jobs.values()).reverse().slice(0, 30);
+  res.json({ jobs: list });
 });
 
 // List saved animations & images in uploads/

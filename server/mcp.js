@@ -31,6 +31,10 @@ export function checkWhisperAvailable(force = false) {
   return cachedWhisperStatus;
 }
 
+export function runWhisperAlignForApi({ audioPath, referenceText, maxChars = 60, tempDir }) {
+  return runWhisperAlign({ audioPath, referenceText, maxChars, tempDir });
+}
+
 function runWhisperAlign({ audioPath, referenceText, maxChars = 60, tempDir }) {
   return new Promise((resolve, reject) => {
     const py = getPythonBin();
