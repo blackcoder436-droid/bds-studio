@@ -46,7 +46,7 @@ function runWhisperAlign({ audioPath, referenceText, maxChars = 60, tempDir }) {
       '--ffmpeg',
       ffmpegPath || 'ffmpeg',
       '--model',
-      process.env.WHISPER_MODEL || 'small',
+      process.env.WHISPER_MODEL || 'medium',
       '--cache-dir',
       WHISPER_CACHE_DIR,
       '--max-chars',
@@ -519,7 +519,7 @@ export function attachMcpEndpoint(app, deps) {
             harfbuzz_burmese_subtitles: true,
             thumbnail_generator: true,
             whisper_configured: checkWhisperAvailable(),
-            whisper_model: process.env.WHISPER_MODEL || 'small',
+            whisper_model: process.env.WHISPER_MODEL || 'medium',
           },
           counts: {
             animations: animations.length,
@@ -730,7 +730,7 @@ export function attachMcpEndpoint(app, deps) {
         (async () => {
           try {
             jobState.status = 'running';
-            jobState.stage = `Running faster-whisper (${process.env.WHISPER_MODEL || 'small'} CPU int8)...`;
+            jobState.stage = `Running faster-whisper (${process.env.WHISPER_MODEL || 'medium'} CPU int8, 30s chunks)...`;
             jobState.progress = 20;
             setJob(jobId, jobState);
 
@@ -767,7 +767,7 @@ export function attachMcpEndpoint(app, deps) {
           job_id: jobId,
           status: 'queued',
           audio_id,
-          model: process.env.WHISPER_MODEL || 'small',
+          model: process.env.WHISPER_MODEL || 'medium',
         };
       }
 

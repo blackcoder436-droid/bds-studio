@@ -189,11 +189,32 @@ def detect_vocal_spans_from_pcm(audio_np: np.ndarray, sr: int = 16000):
     return spans
 
 
+def validate_segments(segments, audio_duration: float):
+    """
+    Mandatory quality gate: never allow broken/compressed alignment to pass as done.
+    Returns (ok: bool, reason: str).
+    """
+    if not segments:
+        return False, "alignment failed validation: 0 segments produced"
+    first_start = float(segments[0]["start"])
+    last_end = float(segments[-1]["end"])
+    durs = [max(0.0, float(s["end"]) - float(s["start"])) for s in segments]
+    avg_dur = sum(durs) / len(durs)
+
+    if audio_duration > 15.0 and first_start > 10.0:
+        return False, f"alignment failed validation: first segment starts too late ({first_start:.2f}s > 10s)"
+    if avg_dur < 0.8:
+        return False, f"alignment failed validation: average segment duration too short ({avg_dur:.2f}s < 0.8s)"
+    if audio_duration > 20.0 and (last_end - first_start) < audio_duration * 0.45:
+        return False, f"alignment failed validation: span too compressed ({first_start:.2f}s-{last_end:.2f}s vs {audio_duration:.2f}s audio)"
+    return True, "ok"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--audio", required=True)
     parser.add_argument("--ffmpeg", default=os.environ.get("FFMPEG_PATH", "ffmpeg"))
-    parser.add_argument("--model", default=os.environ.get("WHISPER_MODEL", "small"))
+    parser.add_argument("--model", default=os.environ.get("WHISPER_MODEL", "medium"))
     parser.add_argument("--cache-dir", default=os.environ.get("WHISPER_CACHE_DIR", ""))
     parser.add_argument("--reference-file", default="")
     parser.add_argument("--max-chars", type=int, default=60)
@@ -207,8 +228,9 @@ def main():
         )
         sys.exit(2)
 
+    sr = 16000
     audio_np = load_audio_16k_float32(args.audio, args.ffmpeg)
-    audio_duration = round(len(audio_np) / 16000.0, 2)
+    audio_duration = round(len(audio_np) / float(sr), 2)
 
     ref_text = ""
     if args.reference_file and os.path.exists(args.reference_file):
@@ -223,69 +245,98 @@ def main():
         model_kwargs["download_root"] = args.cache_dir
     model = WhisperModel(args.model, **model_kwargs)
 
-    # When reference_text is given, beam_size=1 is 3-4x faster on CPU with identical timing
-    beam = 1 if ref_text else 5
     lang = os.environ.get("WHISPER_LANGUAGE", "my")
-
-    # Pass 1: Sensitive VAD (threshold=0.25) tailored for rhythmic Pali/Burmese chanting
-    segments_gen, info = model.transcribe(
-        audio_np,
-        language=lang,
-        vad_filter=True,
-        vad_parameters={"threshold": 0.25, "min_silence_duration_ms": 350},
-        word_timestamps=True,
-        beam_size=beam,
+    beam = 1 if ref_text else 5
+    prompt_hint = (
+        ref_text[:180]
+        if ref_text
+        else "နမော တဿ ဘဂဝတော အရဟတော သမ္မာသမ္ဗုဒ္ဓဿ။ ယဿာနုဘာဝတော ယက္ခာ၊ ကရဏီယမတ္ထကုသလေန၊ သဗ္ဗသတ္တာ ဘဝန္တု သုခိတတ္တာ။"
     )
-    raw_segments = list(segments_gen)
 
-    # Pass 2 Fallback: If VAD filtered out chanting, automatically retry with vad_filter=False
-    if not raw_segments:
-        segments_gen, info = model.transcribe(
-            audio_np,
+    # 30-second chunking so timing stays accurate across the entire recording
+    chunk_sec = 30.0
+    chunk_samples = int(chunk_sec * sr)
+    all_raw_segments = []
+    speech_spans = []
+
+    offset_samples = 0
+    while offset_samples < len(audio_np):
+        chunk = audio_np[offset_samples : offset_samples + chunk_samples]
+        if len(chunk) < int(0.4 * sr):
+            break
+        offset_sec = offset_samples / float(sr)
+
+        seg_gen, _ = model.transcribe(
+            chunk,
             language=lang,
+            task="transcribe",
             vad_filter=False,
             word_timestamps=True,
             beam_size=beam,
+            temperature=0.0,
+            condition_on_previous_text=False,
+            no_speech_threshold=0.3,
+            log_prob_threshold=-2.0,
+            initial_prompt=prompt_hint,
         )
-        raw_segments = list(segments_gen)
+        chunk_segs = list(seg_gen)
+        chunk_spans = []
+
+        for seg in chunk_segs:
+            s_abs = offset_sec + float(seg.start)
+            e_abs = offset_sec + float(seg.end)
+            all_raw_segments.append((s_abs, e_abs, seg.text))
+            if getattr(seg, "words", None):
+                for w in seg.words:
+                    ws = offset_sec + float(w.start)
+                    we = offset_sec + float(w.end)
+                    if we > ws:
+                        chunk_spans.append((ws, we))
+            elif e_abs > s_abs:
+                chunk_spans.append((s_abs, e_abs))
+
+        # If Whisper missed chanting in this 30s chunk, capture real vocal RMS spans for this chunk
+        if not chunk_spans:
+            pcm_spans = detect_vocal_spans_from_pcm(chunk, sr=sr)
+            chunk_spans = [(offset_sec + s, offset_sec + e) for s, e in pcm_spans]
+
+        speech_spans.extend(chunk_spans)
+        offset_samples += chunk_samples
 
     if ref_text:
         ref_lines = split_reference_lines(ref_text, max_chars=args.max_chars)
-        # Collect exact word-level or segment-level speech intervals from Whisper
-        speech_spans = []
-        for seg in raw_segments:
-            if getattr(seg, "words", None):
-                for w in seg.words:
-                    if w.end > w.start:
-                        speech_spans.append((float(w.start), float(w.end)))
-            elif seg.end > seg.start:
-                speech_spans.append((float(seg.start), float(seg.end)))
-
-        # Real-signal RMS vocal onset fallback if Whisper returned empty timestamps on melodic chanting
-        if not speech_spans:
-            speech_spans = detect_vocal_spans_from_pcm(audio_np, sr=16000)
-
-        if not speech_spans:
-            sys.stderr.write("No vocal audio energy detected in file.\n")
-            sys.exit(3)
-
         out_segments = align_reference_to_speech(ref_lines, speech_spans)
-        mode = "forced-alignment"
+        mode = "forced-alignment-chunked"
+
+        ok, reason = validate_segments(out_segments, audio_duration)
+        if not ok:
+            # Retry alignment directly against full-waveform real-signal RMS vocal spans
+            full_pcm_spans = detect_vocal_spans_from_pcm(audio_np, sr=sr)
+            out_segments = align_reference_to_speech(ref_lines, full_pcm_spans)
+            mode = "forced-alignment-rms"
+            ok, reason = validate_segments(out_segments, audio_duration)
+            if not ok:
+                sys.stderr.write(f"{reason}\n")
+                sys.exit(4)
     else:
         out_segments = []
-        for seg in raw_segments:
+        for s_abs, e_abs, txt in all_raw_segments:
             out_segments.extend(
-                split_whisper_segment(float(seg.start), float(seg.end), seg.text, max_chars=args.max_chars)
+                split_whisper_segment(s_abs, e_abs, txt, max_chars=args.max_chars)
             )
-        mode = "whisper-direct"
+        mode = "whisper-chunked"
+        ok, reason = validate_segments(out_segments, audio_duration)
+        if not ok:
+            sys.stderr.write(f"{reason}\n")
+            sys.exit(4)
 
     print(
         json.dumps(
             {
                 "mode": mode,
                 "model": args.model,
-                "language": getattr(info, "language", "my"),
-                "duration": round(float(getattr(info, "duration", 0.0) or audio_duration), 2),
+                "language": lang,
+                "duration": audio_duration,
                 "segments": out_segments,
             },
             ensure_ascii=False,
