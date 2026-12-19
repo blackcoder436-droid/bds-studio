@@ -154,7 +154,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--audio", required=True)
     parser.add_argument("--ffmpeg", default=os.environ.get("FFMPEG_PATH", "ffmpeg"))
-    parser.add_argument("--model", default=os.environ.get("WHISPER_MODEL", "medium"))
+    parser.add_argument("--model", default=os.environ.get("WHISPER_MODEL", "small"))
+    parser.add_argument("--cache-dir", default=os.environ.get("WHISPER_CACHE_DIR", ""))
     parser.add_argument("--reference-file", default="")
     parser.add_argument("--max-chars", type=int, default=60)
     args = parser.parse_args()
@@ -170,24 +171,30 @@ def main():
     audio_np = load_audio_16k_float32(args.audio, args.ffmpeg)
     audio_duration = round(len(audio_np) / 16000.0, 2)
 
+    ref_text = ""
+    if args.reference_file and os.path.exists(args.reference_file):
+        with open(args.reference_file, "r", encoding="utf-8") as f:
+            ref_text = f.read().strip()
+
     compute_type = os.environ.get("WHISPER_COMPUTE_TYPE", "int8")
     device = os.environ.get("WHISPER_DEVICE", "cpu")
-    model = WhisperModel(args.model, device=device, compute_type=compute_type)
+    model_kwargs = {"device": device, "compute_type": compute_type}
+    if args.cache_dir:
+        os.makedirs(args.cache_dir, exist_ok=True)
+        model_kwargs["download_root"] = args.cache_dir
+    model = WhisperModel(args.model, **model_kwargs)
 
+    # When reference_text is given, beam_size=1 is 3-4x faster on CPU with identical VAD/word timing
+    beam = 1 if ref_text else 5
     segments_gen, info = model.transcribe(
         audio_np,
         vad_filter=True,
         vad_parameters={"min_silence_duration_ms": 300},
         word_timestamps=True,
-        beam_size=5,
+        beam_size=beam,
     )
 
     raw_segments = list(segments_gen)
-
-    ref_text = ""
-    if args.reference_file and os.path.exists(args.reference_file):
-        with open(args.reference_file, "r", encoding="utf-8") as f:
-            ref_text = f.read().strip()
 
     if ref_text:
         ref_lines = split_reference_lines(ref_text, max_chars=args.max_chars)

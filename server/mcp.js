@@ -9,6 +9,7 @@ import { generateAssContent, generateSrtContent, getDefaultMyanmarFont } from '.
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const WHISPER_SCRIPT = path.join(__dirname, 'whisper_align.py');
+const WHISPER_CACHE_DIR = path.resolve(__dirname, '..', 'data', 'whisper-cache');
 
 let cachedWhisperStatus = null;
 
@@ -45,7 +46,9 @@ function runWhisperAlign({ audioPath, referenceText, maxChars = 60, tempDir }) {
       '--ffmpeg',
       ffmpegPath || 'ffmpeg',
       '--model',
-      process.env.WHISPER_MODEL || 'medium',
+      process.env.WHISPER_MODEL || 'small',
+      '--cache-dir',
+      WHISPER_CACHE_DIR,
       '--max-chars',
       String(maxChars),
     ];
@@ -136,7 +139,7 @@ const MCP_TOOLS = [
   {
     name: 'transcribe_audio',
     description:
-      'Transcribe a Burmese/Pali chanting audio file locally using faster-whisper (zero API key). Pass reference_text for known-text forced alignment so spelling is 100% exact and timing matches real audio. Returns segments [{start, end, text}] (<= 60 chars per line).',
+      'Start an async local faster-whisper transcription/forced-alignment job (zero API key, prevents MCP timeouts). Returns job_id immediately; poll get_job to retrieve segments [{start, end, text}].',
     inputSchema: {
       type: 'object',
       properties: {
@@ -387,7 +390,7 @@ export function attachMcpEndpoint(app, deps) {
       job.outputs?.animationUrl ||
       null;
 
-    return {
+    const resp = {
       job_id: job.id,
       status: job.status === 'processing' ? 'running' : job.status,
       progress: job.progress ?? 0,
@@ -400,9 +403,15 @@ export function attachMcpEndpoint(app, deps) {
         en_srt_url: toAbs(job.outputs?.enSrtUrl),
         my_srt_url: toAbs(job.outputs?.mySrtUrl),
         animation_id: job.outputs?.animationId || null,
+        mode: job.outputs?.mode || null,
+        model: job.outputs?.model || null,
       },
       error: job.error || null,
     };
+    if (Array.isArray(job.outputs?.segments)) {
+      resp.segments = job.outputs.segments;
+    }
+    return resp;
   }
 
   /**
@@ -510,7 +519,7 @@ export function attachMcpEndpoint(app, deps) {
             harfbuzz_burmese_subtitles: true,
             thumbnail_generator: true,
             whisper_configured: checkWhisperAvailable(),
-            whisper_model: process.env.WHISPER_MODEL || 'medium',
+            whisper_model: process.env.WHISPER_MODEL || 'small',
           },
           counts: {
             animations: animations.length,
@@ -706,19 +715,59 @@ export function attachMcpEndpoint(app, deps) {
           );
         }
 
-        const result = await runWhisperAlign({
-          audioPath,
-          referenceText: reference_text,
-          maxChars: Math.max(20, Math.min(80, Number(max_chars) || 60)),
-          tempDir: OUTPUTS_DIR,
-        });
+        const jobId = `trans-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const jobState = {
+          id: jobId,
+          status: 'queued',
+          stage: 'Queued local Whisper transcription...',
+          progress: 5,
+          outputs: {},
+          meta: {},
+          error: null,
+        };
+        setJob(jobId, jobState);
+
+        (async () => {
+          try {
+            jobState.status = 'running';
+            jobState.stage = `Running faster-whisper (${process.env.WHISPER_MODEL || 'small'} CPU int8)...`;
+            jobState.progress = 20;
+            setJob(jobId, jobState);
+
+            const result = await runWhisperAlign({
+              audioPath,
+              referenceText: reference_text,
+              maxChars: Math.max(20, Math.min(80, Number(max_chars) || 60)),
+              tempDir: OUTPUTS_DIR,
+            });
+
+            jobState.outputs = {
+              segments: result.segments || [],
+              mode: result.mode,
+              model: result.model,
+            };
+            jobState.meta = {
+              durationSec: result.duration,
+              fileSizeBytes: null,
+              resolution: null,
+            };
+            jobState.status = 'done';
+            jobState.stage = `Transcription complete (${(result.segments || []).length} segments)`;
+            jobState.progress = 100;
+            setJob(jobId, jobState);
+          } catch (err) {
+            jobState.status = 'error';
+            jobState.error = err.message || String(err);
+            jobState.stage = 'Transcription failed';
+            setJob(jobId, jobState);
+          }
+        })();
 
         return {
+          job_id: jobId,
+          status: 'queued',
           audio_id,
-          mode: result.mode,
-          model: result.model,
-          duration_sec: result.duration,
-          segments: result.segments,
+          model: process.env.WHISPER_MODEL || 'small',
         };
       }
 
