@@ -8,7 +8,9 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
+import numpy as np
 
 
 def split_reference_lines(ref_text: str, max_chars: int = 60):
@@ -125,9 +127,33 @@ def align_reference_to_speech(ref_lines, speech_spans):
     return aligned
 
 
+def load_audio_16k_float32(audio_path: str, ffmpeg_bin: str = "ffmpeg") -> np.ndarray:
+    """
+    Decode any audio file directly to 16kHz mono float32 numpy array via FFmpeg,
+    completely bypassing PyAV (av.open) version incompatibilities in faster-whisper.
+    """
+    cmd = [
+        ffmpeg_bin,
+        "-nostdin",
+        "-threads", "0",
+        "-i", audio_path,
+        "-f", "s16le",
+        "-ac", "1",
+        "-acodec", "pcm_s16le",
+        "-ar", "16000",
+        "-",
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if proc.returncode != 0 or not proc.stdout:
+        err = proc.stderr.decode("utf-8", errors="ignore")[-400:]
+        raise RuntimeError(f"FFmpeg audio decode failed (code {proc.returncode}): {err}")
+    return np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--audio", required=True)
+    parser.add_argument("--ffmpeg", default=os.environ.get("FFMPEG_PATH", "ffmpeg"))
     parser.add_argument("--model", default=os.environ.get("WHISPER_MODEL", "medium"))
     parser.add_argument("--reference-file", default="")
     parser.add_argument("--max-chars", type=int, default=60)
@@ -141,12 +167,15 @@ def main():
         )
         sys.exit(2)
 
+    audio_np = load_audio_16k_float32(args.audio, args.ffmpeg)
+    audio_duration = round(len(audio_np) / 16000.0, 2)
+
     compute_type = os.environ.get("WHISPER_COMPUTE_TYPE", "int8")
     device = os.environ.get("WHISPER_DEVICE", "cpu")
     model = WhisperModel(args.model, device=device, compute_type=compute_type)
 
     segments_gen, info = model.transcribe(
-        args.audio,
+        audio_np,
         vad_filter=True,
         vad_parameters={"min_silence_duration_ms": 300},
         word_timestamps=True,
@@ -192,7 +221,7 @@ def main():
                 "mode": mode,
                 "model": args.model,
                 "language": getattr(info, "language", "my"),
-                "duration": round(float(getattr(info, "duration", 0.0)), 2),
+                "duration": round(float(getattr(info, "duration", 0.0) or audio_duration), 2),
                 "segments": out_segments,
             },
             ensure_ascii=False,

@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { spawn, execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
+import ffmpegPath from 'ffmpeg-static';
 import { generateAssContent, generateSrtContent, getDefaultMyanmarFont } from './subtitles.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -37,6 +38,8 @@ function runWhisperAlign({ audioPath, referenceText, maxChars = 60, tempDir }) {
       WHISPER_SCRIPT,
       '--audio',
       audioPath,
+      '--ffmpeg',
+      ffmpegPath || 'ffmpeg',
       '--model',
       process.env.WHISPER_MODEL || 'medium',
       '--max-chars',
