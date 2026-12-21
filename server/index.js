@@ -541,9 +541,9 @@ app.post('/api/v3/compose', async (req, res) => {
         const wmW = Math.max(48, Math.min(280, Number(wm.scaleWidth) || 110));
         filterParts.push(`[0:v]${vChain.join(',')}[vbase]`);
         filterParts.push(`[2:v]scale=${wmW}:-1,format=rgba,colorchannelmixer=aa=${alpha}[wm]`);
-        filterParts.push(`[vbase][wm]overlay=${coords}[vout]`);
+        filterParts.push(`[vbase][wm]overlay=${coords}:format=auto,format=yuv420p[vout]`);
       } else {
-        filterParts.push(`[0:v]${vChain.join(',')}[vout]`);
+        filterParts.push(`[0:v]${vChain.join(',')},format=yuv420p[vout]`);
       }
 
       const lufs = Number(tpl.audio?.normalizeLufs ?? -16);
@@ -558,10 +558,18 @@ app.post('/api/v3/compose', async (req, res) => {
         '-map', '[aout]',
         '-t', String(Number(totalDur.toFixed(2))),
         '-c:v', 'libx264',
+        '-profile:v', 'high',
+        '-level', '4.1',
         '-preset', 'veryfast',
         '-crf', '20',
         '-pix_fmt', 'yuv420p',
+        '-colorspace', 'bt709',
+        '-color_primaries', 'bt709',
+        '-color_trc', 'bt709',
+        '-color_range', 'tv',
         '-c:a', 'aac',
+        '-ar', '48000',
+        '-ac', '2',
         '-b:a', tpl.output?.audioBitrate || '160k',
         '-movflags', '+faststart',
         finalOutPath
