@@ -338,6 +338,41 @@ app.post('/api/v3/preview-subtitle-frame', async (req, res) => {
   }
 });
 
+// ===== V3 EXTRACT CLEAN ANIMATION FRAME FOR THUMBNAIL CANVAS =====
+app.get('/api/v3/extract-frame', async (req, res) => {
+  try {
+    const file = path.basename(String(req.query.file || ''));
+    const sec = Math.max(0, Number(req.query.sec) || 0.5);
+    if (!file) return res.status(400).json({ error: 'file query param required' });
+    const mediaPath = path.join(UPLOADS_DIR, file);
+    if (!fs.existsSync(mediaPath)) return res.status(404).json({ error: 'Media file not found' });
+
+    const frameDir = path.join(OUTPUTS_DIR, '_thumb_frames');
+    fs.mkdirSync(frameDir, { recursive: true });
+    const outName = `frame_${file.replace(/[^a-zA-Z0-9_-]/g, '_')}_${Math.round(sec * 10)}.jpg`;
+    const outPath = path.join(frameDir, outName);
+
+    if (!fs.existsSync(outPath)) {
+      const isVideo = /\.(mp4|mov|webm|mkv)$/i.test(mediaPath);
+      const args = ['-y'];
+      if (isVideo) args.push('-ss', String(sec));
+      args.push(
+        '-i', mediaPath,
+        '-frames:v', '1',
+        '-vf', 'scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,setsar=1',
+        '-q:v', '2',
+        outPath
+      );
+      await runFfmpeg(args);
+    }
+
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.sendFile(outPath);
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
+});
+
 // ===== V3 SERVER HARFBUZZ THUMBNAIL RENDER =====
 app.post('/api/v3/thumbnail', async (req, res) => {
   try {

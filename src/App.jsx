@@ -237,6 +237,7 @@ export default function App() {
               : null
           }
           library={library}
+          onRefreshLibrary={refreshAll}
           burmeseTitle={activeEpisode.burmeseTitle}
           setBurmeseTitle={(v) => handleUpdateEpisode(activeEpisode.id, { burmeseTitle: v })}
           englishSubtitle={activeEpisode.englishSubtitle}
