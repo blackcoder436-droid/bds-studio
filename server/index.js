@@ -9,9 +9,10 @@ import ffmpegPath from 'ffmpeg-static';
 import ffprobeStatic from 'ffprobe-static';
 import { generateAssContent, generateSrtContent, getDefaultMyanmarFont } from './subtitles.js';
 import { transcribeAudioWithGemini, generateVisualWithGemini } from './ai.js';
-import { attachMcpEndpoint, checkWhisperAvailable, runWhisperAlignForApi } from './mcp.js';
+import { attachMcpEndpoint, checkWhisperAvailable, runWhisperAlignForApi, renderThumbnailV3 } from './mcp.js';
 import { createDiskStore } from './store.js';
 import { createProjectManager } from './projects.js';
+import { createTemplateManager } from './templates.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -45,6 +46,7 @@ fs.mkdirSync(DATA_DIR, { recursive: true });
 const jobsStore = createDiskStore(path.join(DATA_DIR, 'jobs.json'), {});
 const libraryStore = createDiskStore(path.join(DATA_DIR, 'library.json'), {});
 const projectManager = createProjectManager(DATA_DIR);
+const templateManager = createTemplateManager(DATA_DIR);
 const libraryMeta = libraryStore.read();
 function persistLibrary() {
   libraryStore.write(libraryMeta);
@@ -184,11 +186,384 @@ function runFfmpeg(args, onProgress, durationSec) {
 app.get('/api/health', (_, res) => {
   res.json({
     ok: true,
-    version: '2.0.0',
+    version: '3.0.0',
     ffmpeg: Boolean(ffmpegPath),
     ffprobe: Boolean(ffprobeStatic?.path),
     whisperConfigured: checkWhisperAvailable(),
   });
+});
+
+// ===== DIRECT ATTACHMENT DOWNLOAD (NO CLOUDFLARE 403) =====
+app.get('/api/download', (req, res) => {
+  const rel = String(req.query.file || '');
+  if (!rel.startsWith('/outputs/') && !rel.startsWith('/uploads/')) {
+    return res.status(400).json({ error: 'Invalid file parameter' });
+  }
+  const baseDir = rel.startsWith('/uploads/') ? UPLOADS_DIR : OUTPUTS_DIR;
+  const subPath = rel.replace(/^\/(outputs|uploads)\//, '');
+  const fullPath = path.resolve(baseDir, subPath);
+  if (!fullPath.startsWith(baseDir) || !fs.existsSync(fullPath)) {
+    return res.status(404).json({ error: 'File not found' });
+  }
+  res.download(fullPath, path.basename(fullPath));
+});
+
+// ===== V3 TEMPLATE MANAGER ENDPOINTS =====
+app.get('/api/templates', (_, res) => {
+  res.json({ templates: templateManager.list() });
+});
+
+app.post('/api/templates', (req, res) => {
+  const template = templateManager.create(req.body || {});
+  res.json({ template });
+});
+
+app.put('/api/templates/:id', (req, res) => {
+  const template = templateManager.update(req.params.id, req.body || {});
+  if (!template) return res.status(404).json({ error: 'Template not found' });
+  res.json({ template });
+});
+
+app.delete('/api/templates/:id', (req, res) => {
+  const ok = templateManager.remove(req.params.id);
+  if (!ok) return res.status(400).json({ error: 'Cannot delete template' });
+  res.json({ ok: true });
+});
+
+// ===== V3 HARFBUZZ SUBTITLE BURN-IN FRAME VERIFICATION =====
+app.post('/api/v3/preview-subtitle-frame', async (req, res) => {
+  try {
+    const {
+      mediaFile = '',
+      sampleText = 'ယဿာနုဘာဝတော ယက္ခာ၊ နေဝ ဒဿေန္တိ ဘီသနံ။',
+      fontSize = 58,
+      marginV = 74,
+      textColor = '#ffffff',
+      boxEnabled = true,
+      boxOpacity = 0.68,
+      frameSec = 1,
+    } = req.body || {};
+
+    const previewDir = path.join(OUTPUTS_DIR, '_sub_preview');
+    fs.mkdirSync(previewDir, { recursive: true });
+    const assPath = path.join(previewDir, 'check.ass');
+    const outName = `frame_${Date.now()}.png`;
+    const outPath = path.join(previewDir, outName);
+
+    fs.writeFileSync(
+      assPath,
+      generateAssContent([{ start: 0, end: 5, pali: sampleText }], {
+        width: 1920,
+        height: 1080,
+        fontName: getDefaultMyanmarFont(),
+        fontSize: Math.max(40, Number(fontSize) || 58),
+        marginV: Number(marginV) || 74,
+        textColor,
+        boxEnabled: Boolean(boxEnabled),
+        boxOpacity: Number(boxOpacity ?? 0.68),
+        maxCharsPerLine: 42,
+      }),
+      'utf8'
+    );
+
+    const mediaPath = mediaFile ? path.join(UPLOADS_DIR, path.basename(mediaFile)) : null;
+    const hasMedia = mediaPath && fs.existsSync(mediaPath);
+    const isVideo = hasMedia && /\.(mp4|mov|webm|mkv)$/i.test(mediaPath);
+
+    const ffArgs = ['-y'];
+    if (hasMedia) {
+      if (isVideo) ffArgs.push('-ss', String(Math.max(0, Number(frameSec) || 1)));
+      ffArgs.push('-i', mediaPath);
+    } else {
+      ffArgs.push('-f', 'lavfi', '-i', 'color=c=#18120e:s=1920x1080:d=1');
+    }
+
+    const vf = [
+      'scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1',
+      `ass='${escapeFfmpegFilterPath(assPath)}'`,
+    ].join(',');
+
+    ffArgs.push('-frames:v', '1', '-vf', vf, outPath);
+    await runFfmpeg(ffArgs);
+
+    res.json({
+      ok: true,
+      imageUrl: `/outputs/_sub_preview/${outName}`,
+      fontUsed: getDefaultMyanmarFont(),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
+});
+
+// ===== V3 SERVER HARFBUZZ THUMBNAIL RENDER =====
+app.post('/api/v3/thumbnail', async (req, res) => {
+  try {
+    const {
+      mediaFile = '',
+      burmeseTitle = 'မေတ္တာသုတ်',
+      englishSubtitle = 'METTA SUTTA',
+      sayadawName = '',
+      alignSide = 'left',
+      fontSize = 0,
+      textColor = 'gold',
+      frameSec = 1,
+    } = req.body || {};
+
+    const jobId = `thumb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const jobDir = path.join(OUTPUTS_DIR, jobId);
+    fs.mkdirSync(jobDir, { recursive: true });
+    const assPath = path.join(jobDir, 'thumb.ass');
+    const outPath = path.join(jobDir, 'thumbnail_1280x720.png');
+    const mediaPath = mediaFile ? path.join(UPLOADS_DIR, path.basename(mediaFile)) : null;
+
+    await renderThumbnailV3({
+      mediaPath,
+      outPath,
+      assPath,
+      burmeseTitle,
+      englishSubtitle,
+      sayadawName,
+      alignSide,
+      fontSize,
+      textColor,
+      frameSec,
+      runFfmpeg,
+      escapeFfmpegFilterPath,
+    });
+
+    const relUrl = `/outputs/${jobId}/thumbnail_1280x720.png`;
+    res.json({
+      ok: true,
+      imageUrl: relUrl,
+      downloadUrl: `/api/download?file=${encodeURIComponent(relUrl)}`,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
+});
+
+// ===== V3 TEMPLATE-POWERED DHAMMA COMPOSE =====
+app.post('/api/v3/compose', async (req, res) => {
+  const {
+    audioFile,
+    mediaFile,
+    subtitles = [],
+    templateId = '',
+    subtitleStyle = null,
+    rounds = 1,
+    titleSlug = 'dhamma',
+  } = req.body || {};
+
+  if (!audioFile || !mediaFile) {
+    return res.status(400).json({ error: 'Both audioFile and mediaFile are required.' });
+  }
+  const audioPath = path.join(UPLOADS_DIR, path.basename(audioFile));
+  const mediaPath = path.join(UPLOADS_DIR, path.basename(mediaFile));
+  if (!fs.existsSync(audioPath) || !fs.existsSync(mediaPath)) {
+    return res.status(404).json({ error: 'Uploaded audio or animation file not found.' });
+  }
+
+  const tpl = (templateId && templateManager.get(templateId)) || templateManager.list()[0];
+  const jobId = `v3-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const jobDir = path.join(OUTPUTS_DIR, jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
+
+  const jobState = {
+    id: jobId,
+    status: 'queued',
+    stage: 'Queued V3 Dhamma Compose...',
+    progress: 4,
+    outputs: {},
+    meta: {},
+    error: null,
+  };
+  jobs.set(jobId, jobState);
+  persistJobs();
+  res.json({ jobId });
+
+  (async () => {
+    try {
+      jobState.status = 'composing';
+      const W = tpl.output?.width || 1920;
+      const H = tpl.output?.height || 1080;
+      const fps = tpl.output?.fps || 30;
+      const singleDur = (await probeDuration(audioPath)) || 120;
+      const totalRounds = Math.max(1, Math.min(30, Number(rounds) || 1));
+      const totalDur = singleDur * totalRounds;
+      const isVideo = /\.(mp4|mov|webm|mkv)$/i.test(mediaPath);
+
+      const safeSlug = String(titleSlug).replace(/[^a-zA-Z0-9-_]/g, '_') || 'dhamma';
+      const subOpts = { ...(tpl.subtitle || {}), ...(subtitleStyle || {}) };
+      const assPath = path.join(jobDir, 'subtitles_my.ass');
+      fs.writeFileSync(
+        assPath,
+        generateAssContent(subtitles, {
+          width: W,
+          height: H,
+          fontName: getDefaultMyanmarFont(),
+          fontSize: Math.max(40, Number(subOpts.fontSize) || 58),
+          marginV: Number(subOpts.marginV) || 74,
+          textColor: subOpts.textColor || '#ffffff',
+          boxEnabled: subOpts.boxEnabled !== false,
+          boxOpacity: Number(subOpts.boxOpacity ?? 0.68),
+          maxCharsPerLine: Number(subOpts.maxCharsPerLine) || 42,
+          rounds: totalRounds,
+          roundDuration: singleDur,
+        }),
+        'utf8'
+      );
+
+      const mySrtPath = path.join(jobDir, `${safeSlug}_my.srt`);
+      const enSrtPath = path.join(jobDir, `${safeSlug}_en.srt`);
+      fs.writeFileSync(mySrtPath, generateSrtContent(subtitles, 'pali', totalRounds, singleDur), 'utf8');
+      fs.writeFileSync(enSrtPath, generateSrtContent(subtitles, 'en', totalRounds, singleDur), 'utf8');
+
+      // Step 1: Seamless 0.5s crossfade loop unit
+      let loopSource = mediaPath;
+      const xfade = Number(tpl.animation?.crossfadeSec ?? 0.5);
+      if (isVideo) {
+        jobState.stage = `Building seamless ${xfade}s crossfade loop...`;
+        jobState.progress = 14;
+        persistJobs();
+        const clipDur = (await probeDuration(mediaPath)) || 10;
+        if (clipDur >= 2.0 && xfade > 0) {
+          const bodyLen = Number((clipDur - xfade).toFixed(3));
+          const seamlessPath = path.join(jobDir, '_loop_seamless.mp4');
+          const fcSafe = [
+            `[0:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},setsar=1,fps=${fps},split=2[a][b]`,
+            `[a]trim=start=${xfade}:end=${clipDur},setpts=PTS-STARTPTS[main]`,
+            `[b]trim=start=0:end=${xfade},setpts=PTS-STARTPTS+${Number((bodyLen - xfade).toFixed(3))}/TB,format=yuva420p,fade=t=in:st=${Number((bodyLen - xfade).toFixed(3))}:d=${xfade}:alpha=1[tail_blend]`,
+            `[main][tail_blend]overlay=eof_action=pass,format=yuv420p[out]`,
+          ].join(';');
+          try {
+            await runFfmpeg([
+              '-y', '-i', mediaPath, '-filter_complex', fcSafe,
+              '-map', '[out]', '-t', String(bodyLen), '-an',
+              '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p',
+              seamlessPath,
+            ]);
+            loopSource = seamlessPath;
+          } catch {}
+        }
+      }
+
+      // Step 2: Compose 1080p MP4 with HarfBuzz subtitles, fade in/out, -16 LUFS, optional watermark
+      const outName = totalRounds > 1 ? `${safeSlug}_${totalRounds}rounds.mp4` : `${safeSlug}_1080p.mp4`;
+      const finalOutPath = path.join(jobDir, outName);
+
+      const fadeIn = Number(tpl.fade?.fadeInSec ?? 1.0);
+      const fadeOut = Number(tpl.fade?.fadeOutSec ?? 1.0);
+      const fadeOutStart = Math.max(0.5, Number((totalDur - fadeOut).toFixed(2)));
+
+      const ffArgs = ['-y'];
+      if (isVideo) ffArgs.push('-stream_loop', '-1', '-i', loopSource);
+      else ffArgs.push('-loop', '1', '-framerate', String(fps), '-i', loopSource);
+
+      if (totalRounds > 1) ffArgs.push('-stream_loop', String(totalRounds - 1));
+      ffArgs.push('-i', audioPath);
+
+      const wm = tpl.watermark || {};
+      const wmPath = wm.enabled && wm.logoFile ? path.join(UPLOADS_DIR, path.basename(wm.logoFile)) : null;
+      const hasWm = Boolean(wmPath && fs.existsSync(wmPath));
+      if (hasWm) ffArgs.push('-i', wmPath);
+
+      const vChain = [];
+      if (!isVideo || loopSource === mediaPath) {
+        vChain.push(`scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},setsar=1,fps=${fps}`);
+      }
+      if (subtitles.some((s) => (s.pali || s.text) && s.end > s.start)) {
+        vChain.push(`ass='${escapeFfmpegFilterPath(assPath)}'`);
+      }
+      if (fadeIn > 0) vChain.push(`fade=t=in:st=0:d=${fadeIn}`);
+      if (fadeOut > 0) vChain.push(`fade=t=out:st=${fadeOutStart}:d=${fadeOut}`);
+
+      const filterParts = [];
+      if (hasWm) {
+        const pad = 34;
+        const posMap = {
+          'top-right': `W-w-${pad}:${pad}`,
+          'top-left': `${pad}:${pad}`,
+          'bottom-right': `W-w-${pad}:H-h-${pad}`,
+          'bottom-left': `${pad}:H-h-${pad}`,
+        };
+        const coords = posMap[wm.position] || posMap['top-right'];
+        const alpha = Math.max(0.1, Math.min(1, Number(wm.opacity ?? 0.45)));
+        const wmW = Math.max(48, Math.min(280, Number(wm.scaleWidth) || 110));
+        filterParts.push(`[0:v]${vChain.join(',')}[vbase]`);
+        filterParts.push(`[2:v]scale=${wmW}:-1,format=rgba,colorchannelmixer=aa=${alpha}[wm]`);
+        filterParts.push(`[vbase][wm]overlay=${coords}[vout]`);
+      } else {
+        filterParts.push(`[0:v]${vChain.join(',')}[vout]`);
+      }
+
+      const lufs = Number(tpl.audio?.normalizeLufs ?? -16);
+      const aChain = [`loudnorm=I=${lufs}:TP=-1.5:LRA=11`];
+      if (fadeIn > 0) aChain.push(`afade=t=in:st=0:d=${fadeIn}`);
+      if (fadeOut > 0) aChain.push(`afade=t=out:st=${fadeOutStart}:d=${fadeOut}`);
+      filterParts.push(`[1:a]${aChain.join(',')}[aout]`);
+
+      ffArgs.push(
+        '-filter_complex', filterParts.join(';'),
+        '-map', '[vout]',
+        '-map', '[aout]',
+        '-t', String(Number(totalDur.toFixed(2))),
+        '-c:v', 'libx264',
+        '-preset', 'veryfast',
+        '-crf', '20',
+        '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac',
+        '-b:a', tpl.output?.audioBitrate || '160k',
+        '-movflags', '+faststart',
+        finalOutPath
+      );
+
+      jobState.stage = `Composing ${W}x${H} H.264 (${lufs} LUFS, HarfBuzz Subtitles)...`;
+      persistJobs();
+
+      await runFfmpeg(
+        ffArgs,
+        (pct) => {
+          jobState.progress = Math.min(98, 18 + Math.round(pct * 0.8));
+          persistJobs();
+        },
+        totalDur
+      );
+
+      if (loopSource !== mediaPath && fs.existsSync(loopSource)) {
+        try { fs.unlinkSync(loopSource); } catch {}
+      }
+
+      const stat = fs.statSync(finalOutPath);
+      const vinfo = await probeVideoInfo(finalOutPath);
+      const mp4Rel = `/outputs/${jobId}/${outName}`;
+      const mySrtRel = `/outputs/${jobId}/${path.basename(mySrtPath)}`;
+      const enSrtRel = `/outputs/${jobId}/${path.basename(enSrtPath)}`;
+
+      jobState.status = 'done';
+      jobState.stage = 'V3 Dhamma Video Ready!';
+      jobState.progress = 100;
+      jobState.outputs = {
+        finalVideoUrl: mp4Rel,
+        downloadVideoUrl: `/api/download?file=${encodeURIComponent(mp4Rel)}`,
+        mySrtUrl: mySrtRel,
+        downloadMySrtUrl: `/api/download?file=${encodeURIComponent(mySrtRel)}`,
+        enSrtUrl: enSrtRel,
+        downloadEnSrtUrl: `/api/download?file=${encodeURIComponent(enSrtRel)}`,
+      };
+      jobState.meta = {
+        fileSizeBytes: stat.size,
+        durationSec: vinfo.durationSec,
+        resolution: `${W}x${H}`,
+      };
+      persistJobs();
+    } catch (err) {
+      jobState.status = 'error';
+      jobState.error = err.message || String(err);
+      jobState.stage = 'Failed';
+      persistJobs();
+    }
+  })();
 });
 
 app.get('/api/config', (_, res) => {

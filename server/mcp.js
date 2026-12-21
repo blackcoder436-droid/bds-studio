@@ -192,17 +192,42 @@ const MCP_TOOLS = [
   {
     name: 'make_thumbnail',
     description:
-      'Generate a crisp 1280x720 PNG thumbnail with HarfBuzz Burmese typography (1 large Burmese title + 1 small English subtitle, avoiding Buddha face). If scene_image_id is an animation video, extracts a clean frame automatically.',
+      'Generate a crisp 1280x720 PNG thumbnail with HUGE phone-readable HarfBuzz Burmese typography (110px-145px auto-fit) + smooth gradient (no hard edge) + small English subtitle, avoiding Buddha face. If scene_image_id is an animation video, extracts a clean frame automatically.',
     inputSchema: {
       type: 'object',
       properties: {
         scene_image_id: { type: 'string', description: 'Image ID (from upload_image) or animation video ID (from upload_animation).' },
-        burmese_title: { type: 'string', description: 'Main large Burmese title (e.g. မေတ္တာသုတ်).' },
-        english_subtitle: { type: 'string', description: 'Small single-line English subtitle (e.g. Metta Sutta).' },
+        burmese_title: { type: 'string', description: 'Main HUGE Burmese title (3-5 words max, e.g. မေတ္တာသုတ်).' },
+        english_subtitle: { type: 'string', description: 'Small single-line English subtitle (e.g. METTA SUTTA).' },
         sayadaw_name: { type: 'string', description: 'Optional Sayadaw name.' },
         align_side: { type: 'string', enum: ['left', 'right'], description: 'Side for text to avoid Buddha face (default left).' },
+        font_size: { type: 'number', description: 'Optional override font size (default auto-fit 110-145px).' },
+        text_color: { type: 'string', enum: ['gold', 'white'], description: 'Primary title color (default gold).' },
+        frame_sec: { type: 'number', description: 'Timestamp in seconds if extracting frame from video (default 1).' },
       },
       required: ['burmese_title'],
+    },
+  },
+  {
+    name: 'download_result',
+    description:
+      'Retrieve a rendered MP4, thumbnail PNG, or SRT file by job_id (or relative path) as a direct attachment URL or base64 payload.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: { type: 'string', description: 'Job ID returned by compose_video or make_thumbnail.' },
+        artifact: {
+          type: 'string',
+          enum: ['primary', 'en_srt', 'my_srt'],
+          description: 'Which output file to retrieve (default primary).',
+        },
+        format: {
+          type: 'string',
+          enum: ['signed_url', 'base64'],
+          description: 'Return direct download URL (default) or base64 bytes (for files <= 35MB).',
+        },
+      },
+      required: ['job_id'],
     },
   },
   {
@@ -293,29 +318,42 @@ function escapeAss(text) {
     .replace(/\r?\n/g, '\\N');
 }
 
-function generateThumbnailAss({ burmeseTitle, englishSubtitle, sayadawName, alignSide = 'left' }) {
+function generateThumbnailAss({
+  burmeseTitle,
+  englishSubtitle,
+  sayadawName,
+  alignSide = 'left',
+  fontSize = 0,
+  textColor = 'gold',
+}) {
   const myFont = getDefaultMyanmarFont();
   const enFont = process.platform === 'win32' ? 'Segoe UI' : 'Noto Sans';
   const isRight = alignSide === 'right';
   const align = isRight ? 6 : 4;
-  const marginL = isRight ? 520 : 72;
-  const marginR = isRight ? 72 : 520;
-  const posX = isRight ? 1208 : 72;
+  const marginL = isRight ? 420 : 68;
+  const marginR = isRight ? 68 : 420;
+  const posX = isRight ? 1212 : 68;
   const anTag = isRight ? 9 : 7;
+
+  // V3 Auto-fit HUGE Burmese font size (min 110px, up to 146px for short titles)
+  const titleLen = String(burmeseTitle || '').trim().length;
+  const autoSize = titleLen <= 10 ? 144 : titleLen <= 16 ? 128 : 112;
+  const finalSize = Math.max(110, Number(fontSize) || autoSize);
+  const titlePrimary = textColor === 'white' ? '&H00FFFFFF' : '&H0068C8FF'; // bright crisp white or rich warm gold
 
   const lines = [];
   lines.push(
-    `Dialogue: 0,0:00:00.00,0:00:05.00,Title,,0,0,0,,{\\an${anTag}\\pos(${posX},210)}${escapeAss(burmeseTitle)}`
+    `Dialogue: 0,0:00:00.00,0:00:05.00,Title,,0,0,0,,{\\an${anTag}\\pos(${posX},175)}${escapeAss(burmeseTitle)}`
   );
-  if (sayadawName) {
+  if (englishSubtitle) {
     lines.push(
-      `Dialogue: 0,0:00:00.00,0:00:05.00,Sayadaw,,0,0,0,,{\\an${anTag}\\pos(${posX},360)}${escapeAss(sayadawName)}`
+      `Dialogue: 0,0:00:00.00,0:00:05.00,English,,0,0,0,,{\\an${anTag}\\pos(${posX},370)}${escapeAss(String(englishSubtitle).toUpperCase())}`
     );
   }
-  if (englishSubtitle) {
-    const enY = sayadawName ? 430 : 365;
+  if (sayadawName) {
+    const sy = englishSubtitle ? 445 : 375;
     lines.push(
-      `Dialogue: 0,0:00:00.00,0:00:05.00,English,,0,0,0,,{\\an${anTag}\\pos(${posX},${enY})}${escapeAss(englishSubtitle)}`
+      `Dialogue: 0,0:00:00.00,0:00:05.00,Sayadaw,,0,0,0,,{\\an${anTag}\\pos(${posX},${sy})}${escapeAss(sayadawName)}`
     );
   }
 
@@ -327,14 +365,68 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Title,${myFont},98,&H006BC2F5,&H00FFFFFF,&H00080C18,&H80000000,1,0,0,0,100,100,0,0,1,4.5,3,${align},${marginL},${marginR},40,1
-Style: Sayadaw,${myFont},36,&H00F2F6FA,&H00FFFFFF,&H000A0A10,&H80000000,1,0,0,0,100,100,0,0,1,2.5,2,${align},${marginL},${marginR},40,1
-Style: English,${enFont},30,&H00D4DCE4,&H00FFFFFF,&H000A0A10,&H80000000,0,0,0,0,100,100,0,0,1,2,2,${align},${marginL},${marginR},40,1
+Style: Title,${myFont},${finalSize},${titlePrimary},&H00FFFFFF,&H00080A10,&H90000000,1,0,0,0,100,100,0,0,1,6.5,4.5,${align},${marginL},${marginR},40,1
+Style: English,${enFont},42,&H00F2F6FA,&H00FFFFFF,&H00080A10,&H90000000,1,0,0,0,100,100,2,0,1,3.2,2.5,${align},${marginL},${marginR},40,1
+Style: Sayadaw,${myFont},40,&H00E8EEF5,&H00FFFFFF,&H00080A10,&H90000000,1,0,0,0,100,100,0,0,1,3.0,2.2,${align},${marginL},${marginR},40,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 ${lines.join('\n')}
 `;
+}
+
+export async function renderThumbnailV3({
+  mediaPath,
+  outPath,
+  assPath,
+  burmeseTitle,
+  englishSubtitle = '',
+  sayadawName = '',
+  alignSide = 'left',
+  fontSize = 0,
+  textColor = 'gold',
+  frameSec = 1,
+  runFfmpeg,
+  escapeFfmpegFilterPath,
+}) {
+  fs.writeFileSync(
+    assPath,
+    generateThumbnailAss({
+      burmeseTitle,
+      englishSubtitle,
+      sayadawName,
+      alignSide,
+      fontSize,
+      textColor,
+    }),
+    'utf8'
+  );
+
+  const hasMedia = mediaPath && fs.existsSync(mediaPath);
+  const isVideo = hasMedia && /\.(mp4|mov|webm|mkv)$/i.test(mediaPath);
+
+  // Smooth horizontal dark gradient (NO hard vertical edge!)
+  const gradExpr =
+    alignSide === 'right'
+      ? 'clip((X-460)/820,0,1)*225'
+      : 'clip((820-X)/820,0,1)*225';
+
+  const filterComplex = [
+    `[0:v]scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,setsar=1,format=rgba[bg]`,
+    `color=c=black:s=1280x720:d=1,format=rgba,geq=r=0:g=0:b=0:a='${gradExpr}'[grad]`,
+    `[bg][grad]overlay=0:0:format=auto,ass='${escapeFfmpegFilterPath(assPath)}'[out]`,
+  ].join(';');
+
+  const ffArgs = ['-y'];
+  if (hasMedia) {
+    if (isVideo) ffArgs.push('-ss', String(Math.max(0, Number(frameSec) || 1)));
+    ffArgs.push('-i', mediaPath);
+  } else {
+    ffArgs.push('-f', 'lavfi', '-i', 'color=c=#1a120d:s=1280x720:d=1');
+  }
+  ffArgs.push('-filter_complex', filterComplex, '-map', '[out]', '-frames:v', '1', outPath);
+
+  await runFfmpeg(ffArgs);
 }
 
 export function attachMcpEndpoint(app, deps) {
@@ -1048,6 +1140,9 @@ export function attachMcpEndpoint(app, deps) {
           english_subtitle = '',
           sayadaw_name = '',
           align_side = 'left',
+          font_size = 0,
+          text_color = 'gold',
+          frame_sec = 1,
         } = args;
 
         if (!burmese_title) throw new Error('burmese_title is required.');
@@ -1057,48 +1152,32 @@ export function attachMcpEndpoint(app, deps) {
         fs.mkdirSync(jobDir, { recursive: true });
 
         const assPath = path.join(jobDir, 'thumb.ass');
-        fs.writeFileSync(
-          assPath,
-          generateThumbnailAss({
-            burmeseTitle: burmese_title,
-            englishSubtitle: english_subtitle,
-            sayadawName: sayadaw_name,
-            alignSide: align_side,
-          }),
-          'utf8'
-        );
-
         const outPath = path.join(jobDir, 'thumbnail_1280x720.png');
         const mediaPath = scene_image_id
           ? path.join(UPLOADS_DIR, path.basename(scene_image_id))
           : null;
-        const hasMedia = mediaPath && fs.existsSync(mediaPath);
-        const isVideo = hasMedia && /\.(mp4|mov|webm|mkv)$/i.test(mediaPath);
 
-        const scrimX = align_side === 'right' ? 560 : 0;
-        const vf = [
-          'scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,setsar=1',
-          `drawbox=x=${scrimX}:y=0:w=720:h=720:color=black@0.48:t=fill`,
-          `ass='${escapeFfmpegFilterPath(assPath)}'`,
-        ].join(',');
-
-        const ffArgs = ['-y'];
-        if (hasMedia) {
-          if (isVideo) ffArgs.push('-ss', '00:00:01');
-          ffArgs.push('-i', mediaPath);
-        } else {
-          ffArgs.push('-f', 'lavfi', '-i', 'color=c=#1e140e:s=1280x720:d=1');
-        }
-        ffArgs.push('-frames:v', '1', '-vf', vf, outPath);
-
-        await runFfmpeg(ffArgs);
+        await renderThumbnailV3({
+          mediaPath,
+          outPath,
+          assPath,
+          burmeseTitle: burmese_title,
+          englishSubtitle: english_subtitle,
+          sayadawName: sayadaw_name,
+          alignSide: align_side,
+          fontSize: font_size,
+          textColor: text_color,
+          frameSec: frame_sec,
+          runFfmpeg,
+          escapeFfmpegFilterPath,
+        });
 
         const stat = fs.statSync(outPath);
         const relUrl = `/outputs/${jobId}/thumbnail_1280x720.png`;
         const jobState = {
           id: jobId,
           status: 'done',
-          stage: 'Thumbnail generated!',
+          stage: 'V3 Thumbnail generated!',
           progress: 100,
           outputs: { thumbnailUrl: relUrl },
           meta: { fileSizeBytes: stat.size, durationSec: 0, resolution: '1280x720' },
@@ -1107,6 +1186,60 @@ export function attachMcpEndpoint(app, deps) {
         setJob(jobId, jobState);
 
         return formatJobResponse(jobState, baseUrl);
+      }
+
+      case 'download_result': {
+        const { job_id, artifact = 'primary', format = 'signed_url' } = args;
+        if (!job_id) throw new Error('job_id is required.');
+        const job = jobs.get(job_id);
+        if (!job) throw new Error(`Job not found: ${job_id}`);
+        if (job.status !== 'done') {
+          throw new Error(`Job ${job_id} is not done yet (status: ${job.status}).`);
+        }
+
+        let relUrl = null;
+        if (artifact === 'en_srt') relUrl = job.outputs?.enSrtUrl;
+        else if (artifact === 'my_srt') relUrl = job.outputs?.mySrtUrl;
+        else {
+          relUrl =
+            job.outputs?.finalVideoUrl ||
+            job.outputs?.multiVideoUrl ||
+            job.outputs?.singleVideoUrl ||
+            job.outputs?.thumbnailUrl ||
+            job.outputs?.animationUrl;
+        }
+        if (!relUrl) throw new Error(`Artifact "${artifact}" not found for job ${job_id}.`);
+
+        const relPath = relUrl.replace(/^\/(outputs|uploads)\//, '');
+        const baseDir = relUrl.startsWith('/uploads/') ? UPLOADS_DIR : OUTPUTS_DIR;
+        const fullPath = path.resolve(baseDir, relPath);
+        if (!fullPath.startsWith(baseDir) || !fs.existsSync(fullPath)) {
+          throw new Error(`Result file missing on disk: ${relUrl}`);
+        }
+
+        const stat = fs.statSync(fullPath);
+        const fileName = path.basename(fullPath);
+        if (format === 'base64') {
+          if (stat.size > 35 * 1024 * 1024) {
+            throw new Error(
+              `File is ${(stat.size / 1024 / 1024).toFixed(1)}MB (>35MB base64 limit). Use format="signed_url".`
+            );
+          }
+          return {
+            job_id,
+            file_name: fileName,
+            file_size_bytes: stat.size,
+            base64: fs.readFileSync(fullPath).toString('base64'),
+          };
+        }
+
+        return {
+          job_id,
+          file_name: fileName,
+          file_size_bytes: stat.size,
+          download_url: `${baseUrl}/api/download?file=${encodeURIComponent(relUrl)}`,
+          direct_url: `${baseUrl}${relUrl}`,
+        };
       }
 
       case 'get_job': {
