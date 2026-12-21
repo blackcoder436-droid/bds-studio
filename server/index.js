@@ -695,34 +695,55 @@ app.get('/api/library', (_, res) => {
   }
 });
 
-// Local faster-whisper transcription + forced alignment for Web UI (zero API key!)
+// Local faster-whisper transcription + forced alignment for Web UI (ASYNC JOB — zero Cloudflare 524 timeout!)
 app.post('/api/whisper/transcribe', async (req, res) => {
-  const { audioFile, referenceText = '', maxChars = 60 } = req.body || {};
+  const { audioFile, referenceText = '', maxChars = 42 } = req.body || {};
   if (!audioFile) return res.status(400).json({ error: 'audioFile is required.' });
   const audioPath = path.join(UPLOADS_DIR, path.basename(audioFile));
   if (!fs.existsSync(audioPath)) return res.status(404).json({ error: 'Audio file not found.' });
-  try {
-    const result = await runWhisperAlignForApi({
-      audioPath,
-      referenceText,
-      maxChars,
-      tempDir: OUTPUTS_DIR,
-    });
-    res.json({
-      mode: result.mode,
-      model: result.model,
-      duration: result.duration,
-      subtitles: (result.segments || []).map((s, i) => ({
+
+  const jobId = `trans-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const jobState = {
+    id: jobId,
+    status: 'transcribing',
+    stage: `Running local Whisper (${process.env.WHISPER_MODEL || 'medium'}, 30s chunks)...`,
+    progress: 15,
+    outputs: {},
+    meta: {},
+    error: null,
+  };
+  jobs.set(jobId, jobState);
+  persistJobs();
+  res.json({ jobId, status: 'transcribing' });
+
+  (async () => {
+    try {
+      const result = await runWhisperAlignForApi({
+        audioPath,
+        referenceText,
+        maxChars,
+        tempDir: OUTPUTS_DIR,
+      });
+      const segments = (result.segments || []).map((s, i) => ({
         id: `wh-${Date.now()}-${i}`,
         start: s.start,
         end: s.end,
         pali: s.text,
         en: '',
-      })),
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message || String(err) });
-  }
+      }));
+      jobState.status = 'done';
+      jobState.stage = `Aligned ${segments.length} segments (${result.mode})`;
+      jobState.progress = 100;
+      jobState.outputs = { segments, mode: result.mode, model: result.model };
+      jobState.meta = { durationSec: result.duration };
+      persistJobs();
+    } catch (err) {
+      jobState.status = 'error';
+      jobState.error = err.message || String(err);
+      jobState.stage = 'Transcription failed';
+      persistJobs();
+    }
+  })();
 });
 
 app.get('/api/jobs', (_, res) => {

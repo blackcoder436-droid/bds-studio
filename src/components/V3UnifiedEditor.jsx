@@ -43,6 +43,7 @@ export default function V3UnifiedEditor({
 
   const [refOpen, setRefOpen] = useState(false);
   const [whisperBusy, setWhisperBusy] = useState(false);
+  const [whisperStage, setWhisperStage] = useState('');
   const [whisperErr, setWhisperErr] = useState('');
 
   const [burnFrameUrl, setBurnFrameUrl] = useState('');
@@ -213,6 +214,7 @@ export default function V3UnifiedEditor({
     if (!audio.file) return;
     setWhisperErr('');
     setWhisperBusy(true);
+    setWhisperStage('Starting async Whisper job...');
     try {
       const resp = await fetch('/api/whisper/transcribe', {
         method: 'POST',
@@ -223,13 +225,51 @@ export default function V3UnifiedEditor({
           maxChars: 42,
         }),
       });
-      const d = await resp.json();
+      const text = await resp.text();
+      let d;
+      try {
+        d = JSON.parse(text);
+      } catch {
+        throw new Error(`Server returned non-JSON (HTTP ${resp.status})`);
+      }
       if (!resp.ok) throw new Error(d.error || 'Whisper alignment failed');
-      if (Array.isArray(d.subtitles)) setSegments(d.subtitles);
+
+      if (d.jobId) {
+        setWhisperStage('Whisper medium running on server (no timeout)...');
+        const poll = setInterval(async () => {
+          try {
+            const jr = await fetch(`/api/jobs/${d.jobId}`);
+            const jd = await jr.json();
+            setWhisperStage(jd.stage || 'Transcribing...');
+            if (jd.status === 'done') {
+              clearInterval(poll);
+              setWhisperBusy(false);
+              setWhisperStage('');
+              if (Array.isArray(jd.outputs?.segments)) {
+                setSegments(jd.outputs.segments);
+              }
+            } else if (jd.status === 'error') {
+              clearInterval(poll);
+              setWhisperBusy(false);
+              setWhisperStage('');
+              setWhisperErr(jd.error || 'Whisper alignment failed');
+            }
+          } catch (e) {
+            clearInterval(poll);
+            setWhisperBusy(false);
+            setWhisperStage('');
+            setWhisperErr(e.message);
+          }
+        }, 1500);
+      } else if (Array.isArray(d.subtitles)) {
+        setSegments(d.subtitles);
+        setWhisperBusy(false);
+        setWhisperStage('');
+      }
     } catch (err) {
       setWhisperErr(err.message);
-    } finally {
       setWhisperBusy(false);
+      setWhisperStage('');
     }
   };
 
@@ -615,7 +655,7 @@ export default function V3UnifiedEditor({
               Audio Waveform &amp; Subtitle Timing ({subs.length} segments)
             </strong>
             <button className="btn btn-primary btn-xs" disabled={!audio.file || whisperBusy} onClick={runWhisper}>
-              <Cpu size={12} /> {whisperBusy ? 'Whisper Aligning...' : 'Run Whisper Forced Alignment'}
+              <Cpu size={12} /> {whisperBusy ? whisperStage || 'Whisper Aligning...' : 'Run Whisper Forced Alignment'}
             </button>
             <button className="btn btn-xs" onClick={() => setRefOpen((v) => !v)}>
               <FileText size={12} /> {refOpen ? 'Hide Reference Text' : 'Edit Reference Text'}
