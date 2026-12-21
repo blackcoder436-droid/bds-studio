@@ -77,43 +77,52 @@ function hexToAssColor(hex = '#ffffff', alpha01 = 1) {
   return `&H${aByte}${b}${g}${r}`.toUpperCase();
 }
 
+export function resolveAssFontName(requested = '') {
+  const r = String(requested || '').trim();
+  if (!r || r === 'auto') return getDefaultMyanmarFont();
+  if (process.platform !== 'win32' && r === 'Myanmar Text') return 'Padauk';
+  return r;
+}
+
 export function generateAssContent(subtitles, options = {}) {
   const {
     width = 1920,
     height = 1080,
-    fontName = getDefaultMyanmarFont(),
-    fontSize = 58,
+    fontName = '',
+    fontSize = 60,
+    position = 'bottom', // 'top' | 'center' | 'bottom'
     marginV = 74,
+    bold = true,
+    italic = false,
+    letterSpacing = 0,
     textColor = '#ffffff',
+    outlineColor = '#000000',
+    outlineWidth = 3.5,
     boxEnabled = true,
+    boxColor = '#06070a',
     boxOpacity = 0.68,
-    stylePreset = 'sacred-box',
+    boxPadding = 22,
     maxCharsPerLine = 42,
     rounds = 1,
     roundDuration = 0,
   } = options;
 
+  const resolvedFont = resolveAssFontName(fontName);
+  const alignment = position === 'top' ? 8 : position === 'center' ? 5 : 2;
   const primaryColour = hexToAssColor(textColor, 1);
-  let outlineColour = '&H00000000';
-  let backColour = hexToAssColor('#06070a', boxOpacity);
-  let borderStyle = boxEnabled ? 3 : 1;
-  let outline = boxEnabled ? 16 : 3.5;
-  let shadow = boxEnabled ? 0 : 2.5;
-  let fadeTag = '{\\fad(260,260)}';
-
-  if (stylePreset === 'golden-glow' && !boxEnabled) {
-    outlineColour = '&H00102038';
-    backColour = '&H90050508';
-    borderStyle = 1;
-    outline = 3.8;
-    shadow = 3;
-    fadeTag = '{\\fad(320,300)\\blur0.8}';
-  } else if (boxEnabled) {
-    outlineColour = backColour;
-  }
+  const backColour = hexToAssColor(boxColor, boxOpacity);
+  const borderStyle = boxEnabled ? 3 : 1;
+  // In ASS BorderStyle=3, Outline controls box padding around glyphs (generous padding prevents Myanmar ီ/ု clipping)
+  const outline = boxEnabled ? Math.max(12, Number(boxPadding) || 22) : Math.max(0, Number(outlineWidth) || 3.5);
+  const outlineColour = boxEnabled ? backColour : hexToAssColor(outlineColor, 1);
+  const shadow = boxEnabled ? 0 : 2.5;
+  const boldFlag = bold ? 1 : 0;
+  const italicFlag = italic ? 1 : 0;
+  const spacing = Number(letterSpacing) || 0;
+  const fadeTag = '{\\fad(260,260)}';
 
   const header = `[Script Info]
-Title: Kyar Yeik Dhamma Studio Subtitles V3
+Title: Kyar Yeik Dhamma Studio Subtitles V6
 ScriptType: v4.00+
 PlayResX: ${width}
 PlayResY: ${height}
@@ -122,7 +131,7 @@ WrapStyle: 0
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Dhamma,${fontName},${Math.max(36, Number(fontSize) || 58)},${primaryColour},&H0080D0FF,${outlineColour},${backColour},1,0,0,0,100,100,0,0,${borderStyle},${outline},${shadow},2,96,96,${marginV},1
+Style: Dhamma,${resolvedFont},${Math.max(36, Number(fontSize) || 60)},${primaryColour},&H0080D0FF,${outlineColour},${backColour},${boldFlag},${italicFlag},0,0,100,100,${spacing},0,${borderStyle},${outline},${shadow},${alignment},80,80,${Math.max(20, Number(marginV) || 74)},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text

@@ -60,13 +60,33 @@ export default function V3UnifiedEditor({
   const anim = episode.animation || {};
   const audio = episode.audio || {};
   const subs = episode.subtitles?.segments || [];
-  const subStyle = episode.subtitles?.style || {
-    fontSize: 58,
-    marginV: 74,
-    textColor: '#ffffff',
-    boxEnabled: true,
-    boxOpacity: 0.68,
+  const rawStyle = episode.subtitles?.style || {};
+  const subStyle = {
+    fontName: rawStyle.fontName || 'Padauk',
+    fontSize: rawStyle.fontSize ?? 60,
+    position: rawStyle.position || 'bottom', // 'top' | 'center' | 'bottom'
+    marginV: rawStyle.marginV ?? 74,
+    bold: rawStyle.bold !== false,
+    italic: Boolean(rawStyle.italic),
+    lineHeight: rawStyle.lineHeight ?? 1.75,
+    letterSpacing: rawStyle.letterSpacing ?? 0,
+    textColor: rawStyle.textColor || '#ffffff',
+    outlineColor: rawStyle.outlineColor || '#000000',
+    outlineWidth: rawStyle.outlineWidth ?? 3.5,
+    boxEnabled: rawStyle.boxEnabled !== false,
+    boxColor: rawStyle.boxColor || '#06070a',
+    boxOpacity: rawStyle.boxOpacity ?? 0.68,
+    boxPadding: rawStyle.boxPadding ?? 22,
+    boxRadius: rawStyle.boxRadius ?? 10,
   };
+
+  function hexToRgba(hex, alpha) {
+    const c = String(hex || '#06070a').replace('#', '').padEnd(6, '0');
+    const r = parseInt(c.slice(0, 2), 16) || 0;
+    const g = parseInt(c.slice(2, 4), 16) || 0;
+    const b = parseInt(c.slice(4, 6), 16) || 0;
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  }
   const rounds = episode.rounds || 1;
   const duration = audio.duration || 130;
   const totalOutputDuration = duration * rounds;
@@ -287,11 +307,20 @@ export default function V3UnifiedEditor({
         body: JSON.stringify({
           mediaFile: anim.file || '',
           sampleText,
+          fontName: subStyle.fontName,
           fontSize: subStyle.fontSize,
+          position: subStyle.position,
           marginV: subStyle.marginV,
+          bold: subStyle.bold,
+          italic: subStyle.italic,
+          letterSpacing: subStyle.letterSpacing,
           textColor: subStyle.textColor,
+          outlineColor: subStyle.outlineColor,
+          outlineWidth: subStyle.outlineWidth,
           boxEnabled: subStyle.boxEnabled,
+          boxColor: subStyle.boxColor,
           boxOpacity: subStyle.boxOpacity,
+          boxPadding: subStyle.boxPadding,
           frameSec: 1,
         }),
       });
@@ -456,24 +485,42 @@ export default function V3UnifiedEditor({
               <div
                 style={{
                   position: 'absolute',
-                  left: '5%',
-                  right: '5%',
-                  bottom: `${Math.round((subStyle.marginV / 1080) * 100)}%`,
-                  textAlign: 'center',
+                  left: 0,
+                  right: 0,
+                  ...(subStyle.position === 'top'
+                    ? { top: `${Math.round((subStyle.marginV / 1080) * 100)}%` }
+                    : subStyle.position === 'center'
+                      ? { top: '50%', transform: 'translateY(-50%)' }
+                      : { bottom: `${Math.round((subStyle.marginV / 1080) * 100)}%` }),
+                  display: 'flex',
+                  justifyContent: 'center',
+                  alignItems: 'center',
+                  padding: '0 4%',
                   pointerEvents: 'none',
                 }}
               >
                 <span
-                  className="font-serif-my"
                   style={{
                     display: 'inline-block',
+                    textAlign: 'center',
+                    maxWidth: '92%',
+                    fontFamily: `"${subStyle.fontName}", "Padauk", "Noto Serif Myanmar", "Noto Sans Myanmar", sans-serif`,
                     fontSize: `${Math.round(subStyle.fontSize * 0.34)}px`,
-                    fontWeight: 700,
+                    fontWeight: subStyle.bold ? 700 : 400,
+                    fontStyle: subStyle.italic ? 'italic' : 'normal',
+                    lineHeight: subStyle.lineHeight,
+                    letterSpacing: `${subStyle.letterSpacing}px`,
                     color: subStyle.textColor,
-                    padding: subStyle.boxEnabled ? '5px 14px' : '2px 8px',
-                    borderRadius: 6,
-                    background: subStyle.boxEnabled ? `rgba(6,7,10,${subStyle.boxOpacity})` : 'transparent',
-                    textShadow: '0 2px 8px rgba(0,0,0,0.95)',
+                    padding: subStyle.boxEnabled
+                      ? `${Math.round(subStyle.boxPadding * 0.48)}px ${Math.round(subStyle.boxPadding * 0.95)}px`
+                      : '4px 10px',
+                    borderRadius: `${subStyle.boxRadius}px`,
+                    background: subStyle.boxEnabled
+                      ? hexToRgba(subStyle.boxColor, subStyle.boxOpacity)
+                      : 'transparent',
+                    textShadow: subStyle.boxEnabled
+                      ? '0 1px 4px rgba(0,0,0,0.65)'
+                      : `0 2px 8px ${subStyle.outlineColor}, 0 0 3px ${subStyle.outlineColor}`,
                   }}
                 >
                   {activeSub?.pali || subs[0]?.pali}
@@ -572,39 +619,163 @@ export default function V3UnifiedEditor({
             </div>
           </div>
 
-          {/* Subtitle Style Compact Controls */}
-          <div className="row">
-            <div style={{ flex: 1 }}>
-              <label className="label">Sub Size ({subStyle.fontSize}px)</label>
-              <input
-                type="range"
-                min={54}
-                max={78}
-                value={subStyle.fontSize}
-                onChange={(e) => setStyle({ fontSize: Number(e.target.value) })}
-                style={{ width: '100%', accentColor: '#06b6d4' }}
-              />
+          {/* Full Subtitle Box & Typography Studio */}
+          <div className="asset-card" style={{ padding: 10, display: 'flex', flexDirection: 'column', gap: 9 }}>
+            <div className="row" style={{ justifyContent: 'space-between' }}>
+              <strong style={{ fontSize: 12, color: 'var(--gold)' }}>Subtitle Typography &amp; Box Style</strong>
+              <div className="row" style={{ gap: 4 }}>
+                {['top', 'center', 'bottom'].map((pos) => (
+                  <button
+                    key={pos}
+                    className={`btn btn-xs ${subStyle.position === pos ? 'btn-primary' : ''}`}
+                    onClick={() => setStyle({ position: pos })}
+                  >
+                    {pos === 'top' ? 'အပေါ်' : pos === 'center' ? 'အလယ်' : 'အောက်'}
+                  </button>
+                ))}
+              </div>
             </div>
-            <div style={{ flex: 1 }}>
-              <label className="label">Box Opacity ({Math.round(subStyle.boxOpacity * 100)}%)</label>
-              <input
-                type="range"
-                min={0.2}
-                max={0.95}
-                step={0.05}
-                value={subStyle.boxOpacity}
-                onChange={(e) => setStyle({ boxOpacity: parseFloat(e.target.value) })}
-                style={{ width: '100%', accentColor: '#06b6d4' }}
-              />
+
+            <div className="row">
+              <div style={{ flex: 1 }}>
+                <label className="label">Font Family</label>
+                <select
+                  className="select"
+                  style={{ padding: '4px 8px', fontSize: 11.5 }}
+                  value={subStyle.fontName}
+                  onChange={(e) => setStyle({ fontName: e.target.value })}
+                >
+                  <option value="Padauk">Padauk (Myanmar Standard)</option>
+                  <option value="Noto Serif Myanmar">Noto Serif Myanmar</option>
+                  <option value="Noto Sans Myanmar">Noto Sans Myanmar</option>
+                  <option value="Myanmar Text">Myanmar Text</option>
+                </select>
+              </div>
+              <div>
+                <label className="label">Format</label>
+                <div className="row" style={{ gap: 4 }}>
+                  <button
+                    className={`btn btn-xs ${subStyle.bold ? 'btn-primary' : ''}`}
+                    onClick={() => setStyle({ bold: !subStyle.bold })}
+                    title="Bold"
+                    style={{ fontWeight: 800, width: 28 }}
+                  >
+                    B
+                  </button>
+                  <button
+                    className={`btn btn-xs ${subStyle.italic ? 'btn-primary' : ''}`}
+                    onClick={() => setStyle({ italic: !subStyle.italic })}
+                    title="Italic"
+                    style={{ fontStyle: 'italic', width: 28 }}
+                  >
+                    I
+                  </button>
+                </div>
+              </div>
+              <div>
+                <label className="label">Text</label>
+                <input
+                  type="color"
+                  value={subStyle.textColor}
+                  onChange={(e) => setStyle({ textColor: e.target.value })}
+                  style={{ width: 32, height: 26, border: '1px solid var(--border)', borderRadius: 4, background: 'transparent', cursor: 'pointer' }}
+                />
+              </div>
+              <div>
+                <label className="label">Box</label>
+                <input
+                  type="color"
+                  value={subStyle.boxColor}
+                  onChange={(e) => setStyle({ boxColor: e.target.value })}
+                  style={{ width: 32, height: 26, border: '1px solid var(--border)', borderRadius: 4, background: 'transparent', cursor: 'pointer' }}
+                />
+              </div>
             </div>
-            <label className="row" style={{ cursor: 'pointer', fontSize: 11.5 }}>
-              <input
-                type="checkbox"
-                checked={subStyle.boxEnabled}
-                onChange={(e) => setStyle({ boxEnabled: e.target.checked })}
-              />
-              Box
-            </label>
+
+            <div className="row">
+              <div style={{ flex: 1 }}>
+                <label className="label">Size ({subStyle.fontSize}px)</label>
+                <input
+                  type="range"
+                  min={40}
+                  max={90}
+                  value={subStyle.fontSize}
+                  onChange={(e) => setStyle({ fontSize: Number(e.target.value) })}
+                  style={{ width: '100%', accentColor: '#06b6d4' }}
+                />
+              </div>
+              <div style={{ flex: 1 }}>
+                <label className="label">Line Height ({subStyle.lineHeight})</label>
+                <input
+                  type="range"
+                  min={1.3}
+                  max={2.3}
+                  step={0.05}
+                  value={subStyle.lineHeight}
+                  onChange={(e) => setStyle({ lineHeight: parseFloat(e.target.value) })}
+                  style={{ width: '100%', accentColor: '#06b6d4' }}
+                />
+              </div>
+              <div style={{ flex: 1 }}>
+                <label className="label">Margin V ({subStyle.marginV}px)</label>
+                <input
+                  type="range"
+                  min={24}
+                  max={240}
+                  value={subStyle.marginV}
+                  onChange={(e) => setStyle({ marginV: Number(e.target.value) })}
+                  style={{ width: '100%', accentColor: '#06b6d4' }}
+                />
+              </div>
+            </div>
+
+            <div className="row">
+              <label className="row" style={{ cursor: 'pointer', fontSize: 11.5 }}>
+                <input
+                  type="checkbox"
+                  checked={subStyle.boxEnabled}
+                  onChange={(e) => setStyle({ boxEnabled: e.target.checked })}
+                />
+                Box
+              </label>
+              <div style={{ flex: 1 }}>
+                <label className="label">Opacity ({Math.round(subStyle.boxOpacity * 100)}%)</label>
+                <input
+                  type="range"
+                  min={0.1}
+                  max={0.95}
+                  step={0.05}
+                  disabled={!subStyle.boxEnabled}
+                  value={subStyle.boxOpacity}
+                  onChange={(e) => setStyle({ boxOpacity: parseFloat(e.target.value) })}
+                  style={{ width: '100%', accentColor: '#06b6d4' }}
+                />
+              </div>
+              <div style={{ flex: 1 }}>
+                <label className="label">Padding ({subStyle.boxPadding}px)</label>
+                <input
+                  type="range"
+                  min={12}
+                  max={38}
+                  disabled={!subStyle.boxEnabled}
+                  value={subStyle.boxPadding}
+                  onChange={(e) => setStyle({ boxPadding: Number(e.target.value) })}
+                  style={{ width: '100%', accentColor: '#06b6d4' }}
+                />
+              </div>
+              <div style={{ flex: 1 }}>
+                <label className="label">Radius ({subStyle.boxRadius}px)</label>
+                <input
+                  type="range"
+                  min={0}
+                  max={22}
+                  disabled={!subStyle.boxEnabled}
+                  value={subStyle.boxRadius}
+                  onChange={(e) => setStyle({ boxRadius: Number(e.target.value) })}
+                  style={{ width: '100%', accentColor: '#06b6d4' }}
+                />
+              </div>
+            </div>
           </div>
 
           {/* 1-Click 1080p Export */}
