@@ -1,0 +1,758 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Play,
+  Pause,
+  Upload,
+  Cpu,
+  Film,
+  Eye,
+  Scissors,
+  Merge,
+  Plus,
+  Trash2,
+  Download,
+  ArrowLeftRight,
+  CheckCircle2,
+  AlertCircle,
+  FileText,
+} from 'lucide-react';
+
+function fmtTc(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const m = Math.floor(s / 60);
+  const rem = (s % 60).toFixed(1).padStart(4, '0');
+  return `${String(m).padStart(2, '0')}:${rem}`;
+}
+
+export default function V3UnifiedEditor({
+  episode,
+  library,
+  templates,
+  onRefresh,
+  onUpdateEpisode,
+  onBackToQueue,
+  onOpenThumbnail,
+}) {
+  const audioRef = useRef(null);
+  const waveRef = useRef(null);
+
+  const [peaks, setPeaks] = useState([]);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+
+  const [refOpen, setRefOpen] = useState(false);
+  const [whisperBusy, setWhisperBusy] = useState(false);
+  const [whisperErr, setWhisperErr] = useState('');
+
+  const [burnFrameUrl, setBurnFrameUrl] = useState('');
+  const [burnFont, setBurnFont] = useState('');
+  const [burnBusy, setBurnBusy] = useState(false);
+
+  const [exportJob, setExportJob] = useState(null);
+  const [exporting, setExporting] = useState(false);
+
+  const anim = episode.animation || {};
+  const audio = episode.audio || {};
+  const subs = episode.subtitles?.segments || [];
+  const subStyle = episode.subtitles?.style || {
+    fontSize: 58,
+    marginV: 74,
+    textColor: '#ffffff',
+    boxEnabled: true,
+    boxOpacity: 0.68,
+  };
+  const rounds = episode.rounds || 1;
+  const duration = audio.duration || 130;
+  const totalOutputDuration = duration * rounds;
+
+  // Decode real waveform peaks from episode MP3
+  useEffect(() => {
+    if (!audio.url) {
+      setPeaks([]);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const resp = await fetch(audio.url);
+        const buf = await resp.arrayBuffer();
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const decoded = await ctx.decodeAudioData(buf);
+        const raw = decoded.getChannelData(0);
+        const bars = 460;
+        const step = Math.max(1, Math.floor(raw.length / bars));
+        const arr = [];
+        for (let i = 0; i < bars; i++) {
+          let max = 0;
+          const st = i * step;
+          for (let j = 0; j < step && st + j < raw.length; j += 8) {
+            const v = Math.abs(raw[st + j]);
+            if (v > max) max = v;
+          }
+          arr.push(max);
+        }
+        ctx.close().catch(() => {});
+        if (!cancelled) setPeaks(arr);
+      } catch {
+        if (!cancelled) setPeaks([]);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [audio.url]);
+
+  // Draw waveform + subtitle regions + playhead
+  useEffect(() => {
+    const canvas = waveRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const W = canvas.width;
+    const H = canvas.height;
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = '#0c0c10';
+    ctx.fillRect(0, 0, W, H);
+
+    for (const s of subs) {
+      const x1 = (s.start / Math.max(1, duration)) * W;
+      const x2 = (s.end / Math.max(1, duration)) * W;
+      const active = currentTime >= s.start && currentTime <= s.end;
+      ctx.fillStyle = active ? 'rgba(245, 194, 107, 0.28)' : 'rgba(6, 182, 212, 0.12)';
+      ctx.fillRect(x1, 0, Math.max(2, x2 - x1), H);
+      ctx.strokeStyle = active ? '#f5c26b' : 'rgba(6, 182, 212, 0.35)';
+      ctx.beginPath();
+      ctx.moveTo(x1, 0);
+      ctx.lineTo(x1, H);
+      ctx.stroke();
+    }
+
+    if (peaks.length) {
+      const bw = W / peaks.length;
+      ctx.fillStyle = '#38bdf8';
+      for (let i = 0; i < peaks.length; i++) {
+        const bh = Math.max(0.04, peaks[i]) * (H - 12);
+        ctx.fillRect(i * bw, (H - bh) / 2, Math.max(1.2, bw - 0.5), bh);
+      }
+    } else {
+      ctx.fillStyle = '#646476';
+      ctx.font = '12px sans-serif';
+      ctx.fillText(audio.url ? 'Decoding audio waveform...' : 'ညာဘက်မှာ MP3 အသံဖိုင် ရွေးထည့်ပါ (Waveform ပြပေးမည်)', 14, H / 2 + 4);
+    }
+
+    const px = Math.min(W - 1, (currentTime / Math.max(1, duration)) * W);
+    ctx.fillStyle = '#ef4444';
+    ctx.fillRect(px, 0, 2, H);
+  }, [peaks, subs, currentTime, duration, audio.url]);
+
+  useEffect(() => {
+    const a = audioRef.current;
+    if (!a) return;
+    const onTime = () => setCurrentTime(a.currentTime);
+    const onPlay = () => setIsPlaying(true);
+    const onPause = () => setIsPlaying(false);
+    a.addEventListener('timeupdate', onTime);
+    a.addEventListener('play', onPlay);
+    a.addEventListener('pause', onPause);
+    a.addEventListener('ended', onPause);
+    return () => {
+      a.removeEventListener('timeupdate', onTime);
+      a.removeEventListener('play', onPlay);
+      a.removeEventListener('pause', onPause);
+      a.removeEventListener('ended', onPause);
+    };
+  }, [audio.url]);
+
+  const activeIdx = useMemo(
+    () => subs.findIndex((s) => currentTime >= s.start && currentTime <= s.end),
+    [subs, currentTime]
+  );
+  const activeSub = activeIdx >= 0 ? subs[activeIdx] : null;
+
+  const setSegments = (next) => {
+    onUpdateEpisode(episode.id, {
+      subtitles: { ...episode.subtitles, status: next.length ? 'ready' : 'pending', segments: next, style: subStyle },
+    });
+  };
+
+  const setStyle = (patch) => {
+    onUpdateEpisode(episode.id, {
+      subtitles: { ...episode.subtitles, style: { ...subStyle, ...patch } },
+    });
+  };
+
+  const seekAndPlay = (sec, autoPlay = true) => {
+    const t = Math.max(0, Math.min(duration, sec));
+    setCurrentTime(t);
+    if (audioRef.current) {
+      audioRef.current.currentTime = t;
+      if (autoPlay) audioRef.current.play().catch(() => {});
+    }
+  };
+
+  const togglePlay = () => {
+    if (!audioRef.current) return;
+    if (audioRef.current.paused) audioRef.current.play().catch(() => {});
+    else audioRef.current.pause();
+  };
+
+  const handleUploadMp3 = async (file) => {
+    const form = new FormData();
+    form.append('file', file);
+    const resp = await fetch('/api/upload/audio', { method: 'POST', body: form });
+    const d = await resp.json();
+    if (resp.ok) {
+      await onUpdateEpisode(episode.id, {
+        audio: { ...audio, status: 'ready', file: d.filename, url: d.url, duration: d.duration },
+      });
+      onRefresh();
+    }
+  };
+
+  const runWhisper = async () => {
+    if (!audio.file) return;
+    setWhisperErr('');
+    setWhisperBusy(true);
+    try {
+      const resp = await fetch('/api/whisper/transcribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioFile: audio.file,
+          referenceText: (episode.referenceText || '').trim(),
+          maxChars: 42,
+        }),
+      });
+      const d = await resp.json();
+      if (!resp.ok) throw new Error(d.error || 'Whisper alignment failed');
+      if (Array.isArray(d.subtitles)) setSegments(d.subtitles);
+    } catch (err) {
+      setWhisperErr(err.message);
+    } finally {
+      setWhisperBusy(false);
+    }
+  };
+
+  const verifyBurnInFrame = async () => {
+    setBurnBusy(true);
+    try {
+      const sampleText = activeSub?.pali || subs[0]?.pali || 'ယဿာနုဘာဝတော ယက္ခာ၊ နေဝ ဒဿေန္တိ ဘီသနံ။';
+      const resp = await fetch('/api/v3/preview-subtitle-frame', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mediaFile: anim.file || '',
+          sampleText,
+          fontSize: subStyle.fontSize,
+          marginV: subStyle.marginV,
+          textColor: subStyle.textColor,
+          boxEnabled: subStyle.boxEnabled,
+          boxOpacity: subStyle.boxOpacity,
+          frameSec: 1,
+        }),
+      });
+      const d = await resp.json();
+      if (resp.ok) {
+        setBurnFrameUrl(`${d.imageUrl}?t=${Date.now()}`);
+        setBurnFont(d.fontUsed || '');
+      }
+    } finally {
+      setBurnBusy(false);
+    }
+  };
+
+  const startExport = async () => {
+    if (!anim.file || !audio.file) return;
+    setExporting(true);
+    setExportJob({ status: 'queued', stage: 'Starting 1080p V3 Compose...', progress: 5 });
+    try {
+      const resp = await fetch('/api/v3/compose', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioFile: audio.file,
+          mediaFile: anim.file,
+          subtitles: subs,
+          templateId: episode.templateId,
+          subtitleStyle: subStyle,
+          rounds,
+          titleSlug: episode.englishSubtitle || episode.id,
+        }),
+      });
+      const d = await resp.json();
+      if (!resp.ok) throw new Error(d.error || 'Export failed');
+
+      const poll = setInterval(async () => {
+        const jr = await fetch(`/api/jobs/${d.jobId}`);
+        const jd = await jr.json();
+        setExportJob(jd);
+        if (jd.status === 'done') {
+          clearInterval(poll);
+          setExporting(false);
+          onUpdateEpisode(episode.id, {
+            export: {
+              status: 'done',
+              jobId: jd.id,
+              videoUrl: jd.outputs.finalVideoUrl,
+              downloadVideoUrl: jd.outputs.downloadVideoUrl,
+              mySrtUrl: jd.outputs.downloadMySrtUrl,
+              enSrtUrl: jd.outputs.downloadEnSrtUrl,
+            },
+          });
+          onRefresh();
+        } else if (jd.status === 'error') {
+          clearInterval(poll);
+          setExporting(false);
+        }
+      }, 900);
+    } catch (err) {
+      setExportJob({ status: 'error', error: err.message, progress: 0 });
+      setExporting(false);
+    }
+  };
+
+  const splitSeg = (idx) => {
+    const s = subs[idx];
+    if (!s || s.end - s.start < 0.6) return;
+    const mid = Number(((s.start + s.end) / 2).toFixed(1));
+    const words = (s.pali || '').split(' ');
+    const half = Math.ceil(words.length / 2);
+    const next = [...subs];
+    next.splice(
+      idx,
+      1,
+      { ...s, end: mid, pali: words.slice(0, half).join(' ') },
+      { ...s, id: `sp-${Date.now()}`, start: mid, pali: words.slice(half).join(' ') || s.pali }
+    );
+    setSegments(next);
+  };
+
+  const mergeWithNext = (idx) => {
+    if (idx >= subs.length - 1) return;
+    const a = subs[idx];
+    const b = subs[idx + 1];
+    const next = [...subs];
+    next.splice(idx, 2, {
+      ...a,
+      end: b.end,
+      pali: `${a.pali} ${b.pali}`.trim(),
+      en: `${a.en || ''} ${b.en || ''}`.trim(),
+    });
+    setSegments(next);
+  };
+
+  return (
+    <div className="hub-page" style={{ padding: '12px 18px' }}>
+      {audio.url && <audio ref={audioRef} src={audio.url} preload="auto" />}
+
+      {/* Top Episode Header */}
+      <div className="row" style={{ justifyContent: 'space-between', marginBottom: 12 }}>
+        <div className="row">
+          <button className="btn btn-xs" onClick={onBackToQueue}>
+            <ArrowLeft size={13} /> Queue
+          </button>
+          <strong className="font-serif-my" style={{ fontSize: 15, color: 'var(--gold)' }}>
+            3-in-1 Editor — {episode.burmeseTitle}
+          </strong>
+          <span className={`pill ${anim.status === 'approved' ? 'ok' : ''}`}>Anim: {anim.status || 'pending'}</span>
+          <span className={`pill ${audio.status === 'ready' ? 'ok' : ''}`}>
+            MP3: {audio.duration ? fmtTc(audio.duration) : 'pending'}
+          </span>
+          <span className={`pill ${subs.length ? 'ok' : ''}`}>Subs: {subs.length}</span>
+        </div>
+
+        <button className="btn btn-xs" onClick={onOpenThumbnail}>
+          Next: Phone HD Thumbnail →
+        </button>
+      </div>
+
+      {/* TOP HALF: 16:9 Live Preview + Animation/MP3 Sync & Export Controls */}
+      <div style={{ display: 'grid', gridTemplateColumns: '1.15fr 0.85fr', gap: 14, marginBottom: 14, alignItems: 'start' }}>
+        {/* Left: 16:9 Monitor + HarfBuzz Burn-in Check */}
+        <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div className="row" style={{ justifyContent: 'space-between' }}>
+            <strong style={{ fontSize: 13, color: 'var(--gold)' }}>16:9 Live Preview (Animation + Subtitle)</strong>
+            <div className="row">
+              <button className="btn btn-xs" onClick={togglePlay} disabled={!audio.url}>
+                {isPlaying ? <Pause size={12} /> : <Play size={12} />} {fmtTc(currentTime)} / {fmtTc(duration)}
+              </button>
+              <button className="btn btn-primary btn-xs" onClick={verifyBurnInFrame} disabled={burnBusy}>
+                <Eye size={12} /> {burnBusy ? 'Checking...' : 'Verify Burn-in Frame'}
+              </button>
+            </div>
+          </div>
+
+          <div
+            style={{
+              position: 'relative',
+              width: '100%',
+              aspectRatio: '16 / 9',
+              background: '#000',
+              borderRadius: 8,
+              overflow: 'hidden',
+              border: '1px solid var(--border)',
+            }}
+          >
+            {anim.url && (
+              <video
+                key={anim.url}
+                src={anim.url}
+                autoPlay
+                loop
+                muted
+                playsInline
+                ref={(el) => {
+                  if (el) el.playbackRate = anim.speed || 1.0;
+                }}
+                style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+              />
+            )}
+
+            {(activeSub?.pali || subs[0]?.pali) && (
+              <div
+                style={{
+                  position: 'absolute',
+                  left: '5%',
+                  right: '5%',
+                  bottom: `${Math.round((subStyle.marginV / 1080) * 100)}%`,
+                  textAlign: 'center',
+                  pointerEvents: 'none',
+                }}
+              >
+                <span
+                  className="font-serif-my"
+                  style={{
+                    display: 'inline-block',
+                    fontSize: `${Math.round(subStyle.fontSize * 0.34)}px`,
+                    fontWeight: 700,
+                    color: subStyle.textColor,
+                    padding: subStyle.boxEnabled ? '5px 14px' : '2px 8px',
+                    borderRadius: 6,
+                    background: subStyle.boxEnabled ? `rgba(6,7,10,${subStyle.boxOpacity})` : 'transparent',
+                    textShadow: '0 2px 8px rgba(0,0,0,0.95)',
+                  }}
+                >
+                  {activeSub?.pali || subs[0]?.pali}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {burnFrameUrl && (
+            <div>
+              <span className="pill ok" style={{ marginBottom: 6 }}>
+                <CheckCircle2 size={11} /> Real FFmpeg HarfBuzz Frame ({burnFont})
+              </span>
+              <img src={burnFrameUrl} alt="HarfBuzz Check" style={{ width: '100%', borderRadius: 6, border: '1px solid var(--border)' }} />
+            </div>
+          )}
+        </div>
+
+        {/* Right: MP3 + Animation Duration Sync + Subtitle Style + 1080p Export */}
+        <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <strong style={{ fontSize: 13.5, color: 'var(--gold)' }}>Animation + MP3 Duration Sync &amp; Export</strong>
+
+          {/* MP3 Selector */}
+          <div>
+            <label className="label">တရားတော် MP3 Audio</label>
+            <div className="row" style={{ gap: 6 }}>
+              <select
+                className="select"
+                style={{ flex: 1 }}
+                value={audio.file || ''}
+                onChange={(e) => {
+                  const found = library.audios.find((a) => a.filename === e.target.value);
+                  if (found) {
+                    onUpdateEpisode(episode.id, {
+                      audio: { ...audio, status: 'ready', file: found.filename, url: found.url, duration: found.duration },
+                    });
+                  }
+                }}
+              >
+                <option value="">-- Select MP3 from Library --</option>
+                {library.audios.map((a) => (
+                  <option key={a.filename} value={a.filename}>
+                    {a.originalName} ({a.duration ? fmtTc(a.duration) : 'MP3'})
+                  </option>
+                ))}
+              </select>
+              <label className="btn btn-xs" style={{ cursor: 'pointer' }}>
+                <Upload size={12} /> MP3
+                <input type="file" accept="audio/*" hidden onChange={(e) => e.target.files?.[0] && handleUploadMp3(e.target.files[0])} />
+              </label>
+            </div>
+          </div>
+
+          {/* Duration Match Pill */}
+          <div
+            style={{
+              background: 'var(--panel-2)',
+              border: '1px solid var(--border)',
+              borderRadius: 7,
+              padding: '8px 10px',
+              fontSize: 11.5,
+              color: 'var(--muted)',
+            }}
+          >
+            <strong style={{ color: '#22d3ee' }}>Auto Duration Match:</strong> Animation clip ကို{' '}
+            <strong>0.5s Seamless Crossfade Loop</strong> နဲ့ MP3 အရှည် ({fmtTc(totalOutputDuration)}) အတိအကျ
+            အလိုအလျောက် ဆက်ညှိပေးပါမယ်။
+          </div>
+
+          <div className="row">
+            <div style={{ flex: 1 }}>
+              <label className="label">Rounds (အခေါက်)</label>
+              <select
+                className="select"
+                value={rounds}
+                onChange={(e) => onUpdateEpisode(episode.id, { rounds: Number(e.target.value) })}
+              >
+                <option value={1}>1 Round ({fmtTc(duration)})</option>
+                <option value={3}>3 Rounds ({fmtTc(duration * 3)})</option>
+                <option value={9}>9 Rounds ({fmtTc(duration * 9)})</option>
+              </select>
+            </div>
+            <div style={{ flex: 1 }}>
+              <label className="label">Template</label>
+              <select
+                className="select"
+                value={episode.templateId || templates[0]?.id || ''}
+                onChange={(e) => onUpdateEpisode(episode.id, { templateId: e.target.value })}
+              >
+                {templates.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* Subtitle Style Compact Controls */}
+          <div className="row">
+            <div style={{ flex: 1 }}>
+              <label className="label">Sub Size ({subStyle.fontSize}px)</label>
+              <input
+                type="range"
+                min={54}
+                max={78}
+                value={subStyle.fontSize}
+                onChange={(e) => setStyle({ fontSize: Number(e.target.value) })}
+                style={{ width: '100%', accentColor: '#06b6d4' }}
+              />
+            </div>
+            <div style={{ flex: 1 }}>
+              <label className="label">Box Opacity ({Math.round(subStyle.boxOpacity * 100)}%)</label>
+              <input
+                type="range"
+                min={0.2}
+                max={0.95}
+                step={0.05}
+                value={subStyle.boxOpacity}
+                onChange={(e) => setStyle({ boxOpacity: parseFloat(e.target.value) })}
+                style={{ width: '100%', accentColor: '#06b6d4' }}
+              />
+            </div>
+            <label className="row" style={{ cursor: 'pointer', fontSize: 11.5 }}>
+              <input
+                type="checkbox"
+                checked={subStyle.boxEnabled}
+                onChange={(e) => setStyle({ boxEnabled: e.target.checked })}
+              />
+              Box
+            </label>
+          </div>
+
+          {/* 1-Click 1080p Export */}
+          <button
+            className="btn btn-primary"
+            style={{
+              width: '100%',
+              padding: '10px 14px',
+              background: 'linear-gradient(135deg, #d97706, #f5c26b)',
+              color: '#181004',
+              borderColor: '#f5c26b',
+            }}
+            disabled={!anim.file || !audio.file || exporting}
+            onClick={startExport}
+          >
+            <Film size={15} /> {exporting ? 'Composing 1080p MP4...' : `Export 1080p Dhamma MP4 (${rounds}x)`}
+          </button>
+
+          {exportJob && (
+            <div className="asset-card" style={{ padding: 10 }}>
+              <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+                <span style={{ fontSize: 11.5, color: 'var(--gold)' }}>{exportJob.stage}</span>
+                <span style={{ fontSize: 11.5, fontWeight: 700 }}>{exportJob.progress}%</span>
+              </div>
+              <div className="progress-track">
+                <div className="progress-fill" style={{ width: `${exportJob.progress || 0}%` }} />
+              </div>
+              {exportJob.error && <div style={{ color: '#fca5a5', fontSize: 11.5, marginTop: 6 }}>{exportJob.error}</div>}
+              {exportJob.status === 'done' && exportJob.outputs?.downloadVideoUrl && (
+                <div className="row" style={{ marginTop: 10 }}>
+                  <a className="btn btn-primary btn-xs" href={exportJob.outputs.downloadVideoUrl} download>
+                    <Download size={12} /> Download MP4
+                  </a>
+                  <a className="btn btn-xs" href={exportJob.outputs.downloadMySrtUrl} download>
+                    <Download size={12} /> MY .SRT
+                  </a>
+                  <a className="btn btn-xs" href={exportJob.outputs.downloadEnSrtUrl} download>
+                    <Download size={12} /> EN .SRT
+                  </a>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* BOTTOM FULL-WIDTH: WAVEFORM + WHISPER ALIGNMENT + 0.1s SUBTITLE EDITOR */}
+      <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div className="row" style={{ justifyContent: 'space-between' }}>
+          <div className="row">
+            <strong style={{ fontSize: 13.5, color: 'var(--gold)' }}>
+              Audio Waveform &amp; Subtitle Timing ({subs.length} segments)
+            </strong>
+            <button className="btn btn-primary btn-xs" disabled={!audio.file || whisperBusy} onClick={runWhisper}>
+              <Cpu size={12} /> {whisperBusy ? 'Whisper Aligning...' : 'Run Whisper Forced Alignment'}
+            </button>
+            <button className="btn btn-xs" onClick={() => setRefOpen((v) => !v)}>
+              <FileText size={12} /> {refOpen ? 'Hide Reference Text' : 'Edit Reference Text'}
+            </button>
+          </div>
+
+          <div className="row">
+            <button
+              className="btn btn-xs"
+              onClick={() =>
+                setSegments(
+                  subs.map((s) => ({
+                    ...s,
+                    start: Number(Math.max(0, s.start - 0.2).toFixed(1)),
+                    end: Number(Math.max(0.2, s.end - 0.2).toFixed(1)),
+                  }))
+                )
+              }
+            >
+              <ArrowLeftRight size={11} /> -0.2s
+            </button>
+            <button
+              className="btn btn-xs"
+              onClick={() =>
+                setSegments(
+                  subs.map((s) => ({
+                    ...s,
+                    start: Number((s.start + 0.2).toFixed(1)),
+                    end: Number((s.end + 0.2).toFixed(1)),
+                  }))
+                )
+              }
+            >
+              +0.2s
+            </button>
+            <button
+              className="btn btn-xs"
+              onClick={() => {
+                const last = subs[subs.length - 1];
+                const st = last ? Number((last.end + 0.1).toFixed(1)) : 1.0;
+                setSegments([...subs, { id: `seg-${Date.now()}`, start: st, end: Number((st + 3.5).toFixed(1)), pali: '', en: '' }]);
+              }}
+            >
+              <Plus size={12} /> Add
+            </button>
+          </div>
+        </div>
+
+        {refOpen && (
+          <textarea
+            className="textarea font-serif-my"
+            rows={4}
+            placeholder="Paste verified Sutta text here for Whisper Forced Alignment..."
+            value={episode.referenceText || ''}
+            onChange={(e) => onUpdateEpisode(episode.id, { referenceText: e.target.value })}
+          />
+        )}
+
+        {whisperErr && (
+          <div style={{ color: '#fca5a5', fontSize: 12, display: 'flex', gap: 6 }}>
+            <AlertCircle size={15} /> {whisperErr}
+          </div>
+        )}
+
+        <canvas
+          ref={waveRef}
+          width={1200}
+          height={72}
+          style={{ width: '100%', height: 72, borderRadius: 7, border: '1px solid var(--border)', cursor: 'pointer' }}
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+            seekAndPlay(ratio * duration, true);
+          }}
+        />
+
+        <div style={{ maxHeight: 280, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
+          {subs.map((s, idx) => (
+            <div
+              key={s.id || idx}
+              style={{
+                display: 'grid',
+                gridTemplateColumns: '64px 72px 72px 1fr 110px',
+                gap: 6,
+                alignItems: 'center',
+                padding: '5px 8px',
+                borderRadius: 6,
+                background: idx === activeIdx ? 'rgba(245, 194, 107, 0.1)' : 'var(--panel-2)',
+                border: `1px solid ${idx === activeIdx ? 'var(--gold)' : 'var(--border)'}`,
+              }}
+            >
+              <button className="btn btn-primary btn-xs" onClick={() => seekAndPlay(s.start, true)}>
+                <Play size={10} /> #{idx + 1}
+              </button>
+              <input
+                type="number"
+                step="0.1"
+                className="input"
+                style={{ padding: '4px 6px', fontSize: 11.5 }}
+                value={s.start}
+                onChange={(e) =>
+                  setSegments(subs.map((x, i) => (i === idx ? { ...x, start: parseFloat(e.target.value) || 0 } : x)))
+                }
+              />
+              <input
+                type="number"
+                step="0.1"
+                className="input"
+                style={{ padding: '4px 6px', fontSize: 11.5 }}
+                value={s.end}
+                onChange={(e) =>
+                  setSegments(subs.map((x, i) => (i === idx ? { ...x, end: parseFloat(e.target.value) || 0 } : x)))
+                }
+              />
+              <input
+                className="input font-serif-my"
+                style={{ padding: '4px 8px', fontSize: 12.5 }}
+                value={s.pali}
+                onChange={(e) =>
+                  setSegments(subs.map((x, i) => (i === idx ? { ...x, pali: e.target.value } : x)))
+                }
+              />
+              <div className="row" style={{ gap: 4, justifyContent: 'flex-end' }}>
+                <button className="btn btn-xs" onClick={() => splitSeg(idx)} title="Split">
+                  <Scissors size={11} />
+                </button>
+                <button className="btn btn-xs" disabled={idx >= subs.length - 1} onClick={() => mergeWithNext(idx)} title="Merge">
+                  <Merge size={11} />
+                </button>
+                <button className="btn btn-xs btn-danger" onClick={() => setSegments(subs.filter((_, i) => i !== idx))}>
+                  <Trash2 size={11} />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}

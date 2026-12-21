@@ -13,6 +13,7 @@ import { attachMcpEndpoint, checkWhisperAvailable, runWhisperAlignForApi, render
 import { createDiskStore } from './store.js';
 import { createProjectManager } from './projects.js';
 import { createTemplateManager } from './templates.js';
+import { createEpisodeManager } from './episodes.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -47,6 +48,7 @@ const jobsStore = createDiskStore(path.join(DATA_DIR, 'jobs.json'), {});
 const libraryStore = createDiskStore(path.join(DATA_DIR, 'library.json'), {});
 const projectManager = createProjectManager(DATA_DIR);
 const templateManager = createTemplateManager(DATA_DIR);
+const episodeManager = createEpisodeManager(DATA_DIR);
 const libraryMeta = libraryStore.read();
 function persistLibrary() {
   libraryStore.write(libraryMeta);
@@ -227,6 +229,28 @@ app.put('/api/templates/:id', (req, res) => {
 app.delete('/api/templates/:id', (req, res) => {
   const ok = templateManager.remove(req.params.id);
   if (!ok) return res.status(400).json({ error: 'Cannot delete template' });
+  res.json({ ok: true });
+});
+
+// ===== V3 EPISODE PRODUCTION QUEUE ENDPOINTS =====
+app.get('/api/episodes', (_, res) => {
+  res.json({ episodes: episodeManager.list() });
+});
+
+app.post('/api/episodes', (req, res) => {
+  const episode = episodeManager.create(req.body || {});
+  res.json({ episode });
+});
+
+app.put('/api/episodes/:id', (req, res) => {
+  const episode = episodeManager.update(req.params.id, req.body || {});
+  if (!episode) return res.status(404).json({ error: 'Episode not found' });
+  res.json({ episode });
+});
+
+app.delete('/api/episodes/:id', (req, res) => {
+  const ok = episodeManager.remove(req.params.id);
+  if (!ok) return res.status(404).json({ error: 'Episode not found' });
   res.json({ ok: true });
 });
 
@@ -1426,6 +1450,7 @@ attachMcpEndpoint(app, {
   libraryMeta,
   persistLibrary,
   projectManager,
+  episodeManager,
   probeDuration,
   probeVideoInfo,
   runFfmpeg,

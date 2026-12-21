@@ -293,6 +293,43 @@ const MCP_TOOLS = [
       required: ['project_id', 'media_id'],
     },
   },
+  {
+    name: 'list_episodes',
+    description: 'List all scheduled Dhamma production queue episodes (with approval, animation, audio, subtitle, and export statuses).',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'create_episode',
+    description: 'Add a new Dhamma video episode to the Production Queue (e.g. scheduled by Muse AI for Admin review & approval).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        slot_time: { type: 'string', description: 'Schedule slot, e.g. 06:00' },
+        schedule_date: { type: 'string', description: 'YYYY-MM-DD' },
+        burmese_title: { type: 'string' },
+        english_subtitle: { type: 'string' },
+        sayadaw_name: { type: 'string' },
+        reference_text: { type: 'string' },
+        animation_id: { type: 'string', description: 'Optional animation_id already uploaded.' },
+        audio_id: { type: 'string', description: 'Optional audio_id already uploaded.' },
+      },
+      required: ['burmese_title'],
+    },
+  },
+  {
+    name: 'update_episode',
+    description: 'Attach a newly generated animation_id (as a new version for Admin review) or audio_id to an existing episode in the Production Queue.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        episode_id: { type: 'string' },
+        animation_id: { type: 'string' },
+        audio_id: { type: 'string' },
+        reference_text: { type: 'string' },
+      },
+      required: ['episode_id'],
+    },
+  },
 ];
 
 function timingSafeMatch(a, b) {
@@ -438,6 +475,7 @@ export function attachMcpEndpoint(app, deps) {
     libraryMeta,
     persistLibrary,
     projectManager,
+    episodeManager,
     probeDuration,
     probeVideoInfo,
     runFfmpeg,
@@ -1322,6 +1360,76 @@ export function attachMcpEndpoint(app, deps) {
           projectManager.update(project_id, { tracks: { video: nextVideo } });
           return { ok: true, project_id, track: 'video', clip };
         }
+      }
+
+      case 'list_episodes': {
+        return {
+          episodes: episodeManager.list().map((e) => ({
+            id: e.id,
+            slot_time: e.slotTime,
+            schedule_date: e.scheduleDate,
+            burmese_title: e.burmeseTitle,
+            english_subtitle: e.englishSubtitle,
+            sayadaw_name: e.sayadawName,
+            approved: e.approved,
+            animation_status: e.animation?.status,
+            animation_file: e.animation?.file,
+            audio_status: e.audio?.status,
+            audio_file: e.audio?.file,
+            subtitles_count: e.subtitles?.segments?.length || 0,
+            export_status: e.export?.status,
+          })),
+        };
+      }
+
+      case 'create_episode': {
+        const ep = episodeManager.create({
+          slotTime: args.slot_time || '06:00',
+          scheduleDate: args.schedule_date,
+          burmeseTitle: args.burmese_title,
+          englishSubtitle: args.english_subtitle || '',
+          sayadawName: args.sayadaw_name || '',
+          referenceText: args.reference_text || '',
+          animationFile: args.animation_id || '',
+          audioFile: args.audio_id || '',
+        });
+        return { episode_id: ep.id, episode: ep };
+      }
+
+      case 'update_episode': {
+        const cur = episodeManager.get(args.episode_id);
+        if (!cur) throw new Error(`Episode not found: ${args.episode_id}`);
+        const patch = {};
+        if (args.reference_text !== undefined) patch.referenceText = args.reference_text;
+        if (args.animation_id) {
+          const versions = [...(cur.animation?.versions || [])];
+          versions.push({
+            file: args.animation_id,
+            url: `/uploads/${args.animation_id}`,
+            label: `v${versions.length + 1}`,
+            createdAt: Date.now(),
+          });
+          patch.animation = {
+            ...cur.animation,
+            status: 'review',
+            file: args.animation_id,
+            url: `/uploads/${args.animation_id}`,
+            versions,
+          };
+        }
+        if (args.audio_id) {
+          const full = path.join(UPLOADS_DIR, path.basename(args.audio_id));
+          const dur = fs.existsSync(full) ? await probeDuration(full) : 0;
+          patch.audio = {
+            ...cur.audio,
+            status: 'ready',
+            file: args.audio_id,
+            url: `/uploads/${args.audio_id}`,
+            duration: Number(dur.toFixed(2)),
+          };
+        }
+        const updated = episodeManager.update(args.episode_id, patch);
+        return { ok: true, episode: updated };
       }
 
       default:
