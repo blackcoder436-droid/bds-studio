@@ -198,9 +198,9 @@ export function generateAssContent(subtitles, options = {}) {
   const primaryColour = hexToAssColor(textColor, 1);
   const outlineColour = hexToAssColor(outlineColor, 1);
   const backColour = '&H80000000';
-  // Always use clean BorderStyle=1 for text; when boxEnabled, Layer 0 draws a true rounded vector pill box!
-  const textOutline = boxEnabled ? Math.min(2.2, Number(outlineWidth) || 1.8) : Math.max(0, Number(outlineWidth) || 3.5);
-  const textShadow = boxEnabled ? 1.5 : 2.5;
+  // When boxEnabled, use ZERO hard black stroke (only soft drop-shadow) so gold/white text looks clean & bright like Live Preview!
+  const textOutline = boxEnabled ? 0 : Math.max(0, Number(outlineWidth) || 3.5);
+  const textShadow = boxEnabled ? 2.0 : 2.5;
   const boldFlag = bold ? 1 : 0;
   const italicFlag = italic ? 1 : 0;
   const spacing = Number(letterSpacing) || 0;
@@ -240,11 +240,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       const numLines = lines.length;
       const maxUnits = Math.max(...lines.map((l) => countMyanmarAdvanceUnits(l)));
 
-      const padX = Math.round(pad * 1.65) + 26;
-      const padY = Math.round(pad * 0.65) + 12;
-      const estTextW = Math.round(maxUnits * fSize * (bold ? 1.05 : 0.98)) + spacing * Math.max(0, lines[0].length - 1);
-      const boxW = Math.min(width - 100, Math.max(220, estTextW + padX * 2));
-      const boxH = Math.round(numLines * fSize * (lHeight * 0.94) + padY * 2);
+      const padX = Math.round(pad * 1.25) + 18;
+      const padY = Math.round(pad * 0.45) + 8;
+      const estTextW = Math.round(maxUnits * fSize * (bold ? 0.92 : 0.86)) + spacing * Math.max(0, lines[0].length - 1);
+      const boxW = Math.min(width - 100, Math.max(180, estTextW + padX * 2));
+      const boxH = Math.round(numLines * fSize * (0.72 + (lHeight - 1.0) * 0.42) + padY * 2);
 
       let centerY = Math.round(height / 2);
       if (position === 'top') {
