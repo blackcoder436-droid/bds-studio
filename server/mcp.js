@@ -32,11 +32,11 @@ export function checkWhisperAvailable(force = false) {
   return cachedWhisperStatus;
 }
 
-export function runWhisperAlignForApi({ audioPath, referenceText, maxChars = 60, tempDir, fastRms = false }) {
-  return runWhisperAlign({ audioPath, referenceText, maxChars, tempDir, fastRms });
+export function runWhisperAlignForApi({ audioPath, referenceText, maxChars = 48, tempDir }) {
+  return runWhisperAlign({ audioPath, referenceText, maxChars, tempDir });
 }
 
-function runWhisperAlign({ audioPath, referenceText, maxChars = 60, tempDir, fastRms = false }) {
+function runWhisperAlign({ audioPath, referenceText, maxChars = 48, tempDir }) {
   return new Promise((resolve, reject) => {
     const py = getPythonBin();
     const args = [
@@ -52,7 +52,6 @@ function runWhisperAlign({ audioPath, referenceText, maxChars = 60, tempDir, fas
       '--max-chars',
       String(maxChars),
     ];
-    if (fastRms) args.push('--fast-rms');
 
     let refFilePath = '';
     if (referenceText && String(referenceText).trim()) {

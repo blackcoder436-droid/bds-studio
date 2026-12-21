@@ -42,7 +42,10 @@ export default function V3UnifiedEditor({
   const [isPlaying, setIsPlaying] = useState(false);
 
   const [refOpen, setRefOpen] = useState(false);
-  const [alignEngine, setAlignEngine] = useState('fast-rms'); // fast-rms (<2s) | gemini (~8s) | whisper
+  const [importOpen, setImportOpen] = useState(false);
+  const [importText, setImportText] = useState('');
+  const [importErr, setImportErr] = useState('');
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [whisperBusy, setWhisperBusy] = useState(false);
   const [whisperStage, setWhisperStage] = useState('');
   const [whisperErr, setWhisperErr] = useState('');
@@ -223,8 +226,7 @@ export default function V3UnifiedEditor({
         body: JSON.stringify({
           audioFile: audio.file,
           referenceText: (episode.referenceText || '').trim(),
-          maxChars: 42,
-          engine: alignEngine,
+          maxChars: 48,
         }),
       });
       const text = await resp.text();
@@ -656,18 +658,11 @@ export default function V3UnifiedEditor({
             <strong style={{ fontSize: 13.5, color: 'var(--gold)' }}>
               Audio Waveform &amp; Subtitle Timing ({subs.length} segments)
             </strong>
-            <select
-              className="select"
-              style={{ width: 'auto', padding: '4px 8px', fontSize: 11.5 }}
-              value={alignEngine}
-              onChange={(e) => setAlignEngine(e.target.value)}
-            >
-              <option value="fast-rms">Fast Waveform Align (~1.5s, 0 API)</option>
-              <option value="gemini">Gemini 2.5 Flash (~8s, Best Myanmar)</option>
-              <option value="whisper">Local Whisper Medium (Offline, Slow CPU)</option>
-            </select>
             <button className="btn btn-primary btn-xs" disabled={!audio.file || whisperBusy} onClick={runWhisper}>
-              <Cpu size={12} /> {whisperBusy ? whisperStage || 'Aligning...' : 'Auto-Align Subtitles'}
+              <Cpu size={12} /> {whisperBusy ? whisperStage || 'Whisper Aligning...' : 'Run Whisper Alignment'}
+            </button>
+            <button className="btn btn-xs" onClick={() => setImportOpen((v) => !v)}>
+              <Upload size={12} /> Paste SRT / JSON (Gemini Web)
             </button>
             <button className="btn btn-xs" onClick={() => setRefOpen((v) => !v)}>
               <FileText size={12} /> {refOpen ? 'Hide Reference Text' : 'Edit Reference Text'}
@@ -726,6 +721,95 @@ export default function V3UnifiedEditor({
           />
         )}
 
+        {importOpen && (
+          <div className="asset-card" style={{ padding: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className="row" style={{ justifyContent: 'space-between' }}>
+              <strong style={{ fontSize: 12, color: 'var(--gold)' }}>
+                Import Subtitles from Gemini Web Chat (Zero API — Paste JSON or SRT)
+              </strong>
+              <button
+                className="btn btn-xs"
+                onClick={() => {
+                  const p = `Listen to this uploaded Myanmar/Pali chanting MP3 and align EVERY line of this reference text with exact start/end timestamps in seconds (no line > 6s, no gap > 3s). Return ONLY a valid JSON array [{"start": 1.2, "end": 4.5, "text": "..."}]:\n\n${episode.referenceText || ''}`;
+                  navigator.clipboard.writeText(p);
+                  setCopiedPrompt(true);
+                  setTimeout(() => setCopiedPrompt(false), 1800);
+                }}
+              >
+                {copiedPrompt ? 'Copied Prompt!' : 'Copy Gemini Web Chat Prompt'}
+              </button>
+            </div>
+            <textarea
+              className="textarea"
+              rows={4}
+              placeholder='Paste JSON array [{"start": 1.2, "end": 3.5, "text": "..."}] OR SRT text from Gemini Web Chat...'
+              value={importText}
+              onChange={(e) => setImportText(e.target.value)}
+            />
+            {importErr && <div style={{ color: '#fca5a5', fontSize: 11.5 }}>{importErr}</div>}
+            <div className="row">
+              <button
+                className="btn btn-primary btn-xs"
+                onClick={() => {
+                  setImportErr('');
+                  const raw = importText.trim().replace(/^```(?:json|srt)?\s*/i, '').replace(/```\s*$/, '').trim();
+                  if (!raw) return;
+                  try {
+                    if (raw.startsWith('[')) {
+                      const arr = JSON.parse(raw);
+                      if (!Array.isArray(arr) || !arr.length) throw new Error('Empty JSON array');
+                      setSegments(
+                        arr.map((item, i) => ({
+                          id: `imp-${Date.now()}-${i}`,
+                          start: Number(Number(item.start || 0).toFixed(2)),
+                          end: Number(Number(item.end || 0).toFixed(2)),
+                          pali: String(item.text ?? item.pali ?? '').trim(),
+                          en: String(item.en || '').trim(),
+                        }))
+                      );
+                      setImportOpen(false);
+                      setImportText('');
+                    } else if (raw.includes('-->')) {
+                      const toSec = (t) => {
+                        const m = t.trim().match(/(\d+):(\d+):(\d+)[,.](\d+)/);
+                        if (!m) return 0;
+                        return +m[1] * 3600 + +m[2] * 60 + +m[3] + +m[4].padEnd(3, '0').slice(0, 3) / 1000;
+                      };
+                      const parsed = [];
+                      for (const blk of raw.replace(/\r/g, '').split(/\n\n+/)) {
+                        const ls = blk.split('\n').map((l) => l.trim()).filter(Boolean);
+                        const ti = ls.findIndex((l) => l.includes('-->'));
+                        if (ti === -1) continue;
+                        const [a, b] = ls[ti].split('-->');
+                        parsed.push({
+                          id: `srt-${Date.now()}-${parsed.length}`,
+                          start: Number(toSec(a).toFixed(2)),
+                          end: Number(toSec(b).toFixed(2)),
+                          pali: ls.slice(ti + 1).join(' '),
+                          en: '',
+                        });
+                      }
+                      if (!parsed.length) throw new Error('No SRT cues found');
+                      setSegments(parsed);
+                      setImportOpen(false);
+                      setImportText('');
+                    } else {
+                      throw new Error('Paste valid JSON array [...] or SRT format');
+                    }
+                  } catch (e) {
+                    setImportErr(e.message);
+                  }
+                }}
+              >
+                Load into Waveform
+              </button>
+              <button className="btn btn-xs" onClick={() => setImportOpen(false)}>
+                Close
+              </button>
+            </div>
+          </div>
+        )}
+
         {whisperErr && (
           <div style={{ color: '#fca5a5', fontSize: 12, display: 'flex', gap: 6 }}>
             <AlertCircle size={15} /> {whisperErr}
@@ -745,64 +829,85 @@ export default function V3UnifiedEditor({
         />
 
         <div style={{ maxHeight: 280, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
-          {subs.map((s, idx) => (
-            <div
-              key={s.id || idx}
-              style={{
-                display: 'grid',
-                gridTemplateColumns: '64px 72px 72px 1fr 110px',
-                gap: 6,
-                alignItems: 'center',
-                padding: '5px 8px',
-                borderRadius: 6,
-                background: idx === activeIdx ? 'rgba(245, 194, 107, 0.1)' : 'var(--panel-2)',
-                border: `1px solid ${idx === activeIdx ? 'var(--gold)' : 'var(--border)'}`,
-              }}
-            >
-              <button className="btn btn-primary btn-xs" onClick={() => seekAndPlay(s.start, true)}>
-                <Play size={10} /> #{idx + 1}
-              </button>
-              <input
-                type="number"
-                step="0.1"
-                className="input"
-                style={{ padding: '4px 6px', fontSize: 11.5 }}
-                value={s.start}
-                onChange={(e) =>
-                  setSegments(subs.map((x, i) => (i === idx ? { ...x, start: parseFloat(e.target.value) || 0 } : x)))
-                }
-              />
-              <input
-                type="number"
-                step="0.1"
-                className="input"
-                style={{ padding: '4px 6px', fontSize: 11.5 }}
-                value={s.end}
-                onChange={(e) =>
-                  setSegments(subs.map((x, i) => (i === idx ? { ...x, end: parseFloat(e.target.value) || 0 } : x)))
-                }
-              />
-              <input
-                className="input font-serif-my"
-                style={{ padding: '4px 8px', fontSize: 12.5 }}
-                value={s.pali}
-                onChange={(e) =>
-                  setSegments(subs.map((x, i) => (i === idx ? { ...x, pali: e.target.value } : x)))
-                }
-              />
-              <div className="row" style={{ gap: 4, justifyContent: 'flex-end' }}>
-                <button className="btn btn-xs" onClick={() => splitSeg(idx)} title="Split">
-                  <Scissors size={11} />
+          {subs.map((s, idx) => {
+            const segDur = Number((s.end - s.start).toFixed(2));
+            const prevGap = idx > 0 ? Number((s.start - subs[idx - 1].end).toFixed(2)) : 0;
+            const tooLong = segDur > 6.0;
+            const bigGap = prevGap > 3.0;
+            const hasWarn = tooLong || bigGap;
+            return (
+              <div
+                key={s.id || idx}
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: '64px 72px 72px 1fr auto 110px',
+                  gap: 6,
+                  alignItems: 'center',
+                  padding: '5px 8px',
+                  borderRadius: 6,
+                  background: hasWarn
+                    ? 'rgba(239, 68, 68, 0.14)'
+                    : idx === activeIdx
+                      ? 'rgba(245, 194, 107, 0.1)'
+                      : 'var(--panel-2)',
+                  border: `1px solid ${hasWarn ? '#ef4444' : idx === activeIdx ? 'var(--gold)' : 'var(--border)'}`,
+                }}
+              >
+                <button className="btn btn-primary btn-xs" onClick={() => seekAndPlay(s.start, true)}>
+                  <Play size={10} /> #{idx + 1}
                 </button>
-                <button className="btn btn-xs" disabled={idx >= subs.length - 1} onClick={() => mergeWithNext(idx)} title="Merge">
-                  <Merge size={11} />
-                </button>
-                <button className="btn btn-xs btn-danger" onClick={() => setSegments(subs.filter((_, i) => i !== idx))}>
-                  <Trash2 size={11} />
-                </button>
+                <input
+                  type="number"
+                  step="0.1"
+                  className="input"
+                  style={{ padding: '4px 6px', fontSize: 11.5 }}
+                  value={s.start}
+                  onChange={(e) =>
+                    setSegments(subs.map((x, i) => (i === idx ? { ...x, start: parseFloat(e.target.value) || 0 } : x)))
+                  }
+                />
+                <input
+                  type="number"
+                  step="0.1"
+                  className="input"
+                  style={{ padding: '4px 6px', fontSize: 11.5 }}
+                  value={s.end}
+                  onChange={(e) =>
+                    setSegments(subs.map((x, i) => (i === idx ? { ...x, end: parseFloat(e.target.value) || 0 } : x)))
+                  }
+                />
+                <input
+                  className="input font-serif-my"
+                  style={{ padding: '4px 8px', fontSize: 12.5 }}
+                  value={s.pali}
+                  onChange={(e) =>
+                    setSegments(subs.map((x, i) => (i === idx ? { ...x, pali: e.target.value } : x)))
+                  }
+                />
+                <span
+                  style={{
+                    fontSize: 11,
+                    fontWeight: hasWarn ? 700 : 400,
+                    color: hasWarn ? '#f87171' : 'var(--muted)',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {tooLong ? `⚠ ${segDur}s (>6s)` : bigGap ? `⚠ gap ${prevGap}s` : `${segDur}s`}
+                </span>
+                <div className="row" style={{ gap: 4, justifyContent: 'flex-end' }}>
+                  <button className="btn btn-xs" onClick={() => splitSeg(idx)} title="Split">
+                    <Scissors size={11} />
+                  </button>
+                  <button className="btn btn-xs" disabled={idx >= subs.length - 1} onClick={() => mergeWithNext(idx)} title="Merge">
+                    <Merge size={11} />
+                  </button>
+                  <button className="btn btn-xs btn-danger" onClick={() => setSegments(subs.filter((_, i) => i !== idx))}>
+                    <Trash2 size={11} />
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
     </div>
