@@ -186,17 +186,21 @@ export function generateAssContent(subtitles, options = {}) {
 
   const resolvedFont = resolveAssFontName(fontName);
   const fSize = Math.max(36, Number(fontSize) || 60);
+  // libass measures full Myanmar ascent+descent, which renders ~1.48x smaller visually than CSS font-size;
+  // scaling ASS Fontsize by 1.48x makes the exported MP4 match the Studio Live Preview 1-to-1!
+  const assFontSize = Math.round(fSize * 1.48);
   const lHeight = Math.max(1.05, Math.min(2.2, Number(lineHeight) || 1.35));
   const mV = Math.max(20, Number(marginV) || 74);
   const pad = Math.max(8, Number(boxPadding) || 22);
-  const rad = Math.max(0, Number(boxRadius) ?? 16);
+  // Preview renders at ~0.5x of 1920px, so scale radius ~1.8x for 1-to-1 visual pill curve at 1080p
+  const rad = Math.round(Math.max(0, Number(boxRadius) ?? 16) * 1.8);
 
   const primaryColour = hexToAssColor(textColor, 1);
   const outlineColour = hexToAssColor(outlineColor, 1);
   const backColour = '&H80000000';
   // Always use clean BorderStyle=1 for text; when boxEnabled, Layer 0 draws a true rounded vector pill box!
-  const textOutline = boxEnabled ? Math.min(2.5, Number(outlineWidth) || 2.0) : Math.max(0, Number(outlineWidth) || 3.5);
-  const textShadow = boxEnabled ? 1.2 : 2.5;
+  const textOutline = boxEnabled ? Math.min(2.2, Number(outlineWidth) || 1.8) : Math.max(0, Number(outlineWidth) || 3.5);
+  const textShadow = boxEnabled ? 1.5 : 2.5;
   const boldFlag = bold ? 1 : 0;
   const italicFlag = italic ? 1 : 0;
   const spacing = Number(letterSpacing) || 0;
@@ -216,7 +220,7 @@ WrapStyle: 0
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: DhammaBox,Arial,20,&H00000000,&H00000000,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
-Style: Dhamma,${resolvedFont},${fSize},${primaryColour},&H0080D0FF,${outlineColour},${backColour},${boldFlag},${italicFlag},0,0,100,100,${spacing},0,1,${textOutline},${textShadow},5,80,80,${mV},1
+Style: Dhamma,${resolvedFont},${assFontSize},${primaryColour},&H0080D0FF,${outlineColour},${backColour},${boldFlag},${italicFlag},0,0,100,100,${spacing},0,1,${textOutline},${textShadow},5,80,80,${mV},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -236,11 +240,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       const numLines = lines.length;
       const maxUnits = Math.max(...lines.map((l) => countMyanmarAdvanceUnits(l)));
 
-      const padX = Math.round(pad * 1.15) + 20;
-      const padY = Math.round(pad * 0.45) + 8;
-      const estTextW = Math.round(maxUnits * fSize * (bold ? 0.86 : 0.80)) + spacing * Math.max(0, lines[0].length - 1);
-      const boxW = Math.min(width - 100, Math.max(200, estTextW + padX * 2));
-      const boxH = Math.round(numLines * fSize * (lHeight * 0.82) + padY * 2);
+      const padX = Math.round(pad * 1.65) + 26;
+      const padY = Math.round(pad * 0.65) + 12;
+      const estTextW = Math.round(maxUnits * fSize * (bold ? 1.05 : 0.98)) + spacing * Math.max(0, lines[0].length - 1);
+      const boxW = Math.min(width - 100, Math.max(220, estTextW + padX * 2));
+      const boxH = Math.round(numLines * fSize * (lHeight * 0.94) + padY * 2);
 
       let centerY = Math.round(height / 2);
       if (position === 'top') {
