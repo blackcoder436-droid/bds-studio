@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="goldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fff1b8" />
+      <stop offset="45%" stop-color="#f5c26b" />
+      <stop offset="100%" stop-color="#c4821a" />
+    </linearGradient>
+    <linearGradient id="goldSoft" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#fde68a" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#b46f12" stop-opacity="0.9" />
+    </linearGradient>
+  </defs>
+
+  <!-- Subtle Sacred Halo Ring -->
+  <circle cx="256" cy="256" r="224" fill="none" stroke="url(#goldGrad)" stroke-width="6" opacity="0.88" />
+  <circle cx="256" cy="256" r="208" fill="none" stroke="url(#goldGrad)" stroke-width="2" opacity="0.45" />
+
+  <!-- Outer Side Petals -->
+  <path d="M256 352 C190 348 118 312 96 248 C142 254 196 286 256 334 Z" fill="url(#goldSoft)" opacity="0.82" />
+  <path d="M256 352 C322 348 394 312 416 248 C370 254 316 286 256 334 Z" fill="url(#goldSoft)" opacity="0.82" />
+
+  <!-- Mid Side Petals -->
+  <path d="M256 346 C188 320 142 258 148 184 C194 210 232 262 256 326 Z" fill="url(#goldGrad)" opacity="0.92" />
+  <path d="M256 346 C324 320 370 258 364 184 C318 210 280 262 256 326 Z" fill="url(#goldGrad)" opacity="0.92" />
+
+  <!-- Inner Side Petals -->
+  <path d="M256 338 C206 294 188 222 208 152 C236 196 250 252 256 318 Z" fill="url(#goldGrad)" />
+  <path d="M256 338 C306 294 324 222 304 152 C276 196 262 252 256 318 Z" fill="url(#goldGrad)" />
+
+  <!-- Central Sacred Lotus Petal -->
+  <path d="M256 108 C294 176 296 266 256 338 C216 266 218 176 256 108 Z" fill="url(#goldGrad)" stroke="#140d04" stroke-width="2" stroke-opacity="0.25" />
+
+  <!-- Base Lotus Pedestal Arc -->
+  <path d="M168 370 Q256 396 344 370" fill="none" stroke="url(#goldGrad)" stroke-width="6" stroke-linecap="round" />
+  <circle cx="256" cy="398" r="5" fill="#f5c26b" />
+</svg>
