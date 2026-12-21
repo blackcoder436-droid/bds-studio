@@ -33,6 +33,7 @@ export default function V3UnifiedEditor({
   onUpdateEpisode,
   onBackToQueue,
   onOpenThumbnail,
+  onOpenPublish,
 }) {
   const audioRef = useRef(null);
   const waveRef = useRef(null);
@@ -806,19 +807,48 @@ export default function V3UnifiedEditor({
                 <div className="progress-fill" style={{ width: `${exportJob.progress || 0}%` }} />
               </div>
               {exportJob.error && <div style={{ color: '#fca5a5', fontSize: 11.5, marginTop: 6 }}>{exportJob.error}</div>}
-              {exportJob.status === 'done' && exportJob.outputs?.downloadVideoUrl && (
-                <div className="row" style={{ marginTop: 10 }}>
-                  <a className="btn btn-primary btn-xs" href={exportJob.outputs.downloadVideoUrl} download>
-                    <Download size={12} /> Download MP4
-                  </a>
-                  <a className="btn btn-xs" href={exportJob.outputs.downloadMySrtUrl} download>
+            </div>
+          )}
+
+          {/* INSTANT IN-BROWSER FINAL RESULT PLAYER (NO DOWNLOAD NEEDED!) */}
+          {(exportJob?.outputs?.finalVideoUrl || episode.export?.videoUrl) && (
+            <div className="asset-card" style={{ padding: 10, borderColor: 'rgba(34, 197, 94, 0.4)' }}>
+              <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+                <span className="pill ok" style={{ fontSize: 11 }}>
+                  Final 1080p Result Ready — Watch Directly
+                </span>
+                {onOpenPublish && (
+                  <button className="btn btn-gold btn-xs" onClick={onOpenPublish}>
+                    Publish to YouTube →
+                  </button>
+                )}
+              </div>
+              <video
+                key={exportJob?.outputs?.finalVideoUrl || episode.export?.videoUrl}
+                src={exportJob?.outputs?.finalVideoUrl || episode.export?.videoUrl}
+                controls
+                playsInline
+                style={{ width: '100%', aspectRatio: '16/9', borderRadius: 6, background: '#000', display: 'block' }}
+              />
+              <div className="row" style={{ marginTop: 8, flexWrap: 'wrap', gap: 6 }}>
+                <a
+                  className="btn btn-xs"
+                  href={exportJob?.outputs?.downloadVideoUrl || episode.export?.downloadVideoUrl || episode.export?.videoUrl}
+                  download
+                >
+                  <Download size={12} /> Download MP4
+                </a>
+                {(exportJob?.outputs?.downloadMySrtUrl || episode.export?.mySrtUrl) && (
+                  <a className="btn btn-xs" href={exportJob?.outputs?.downloadMySrtUrl || episode.export?.mySrtUrl} download>
                     <Download size={12} /> MY .SRT
                   </a>
-                  <a className="btn btn-xs" href={exportJob.outputs.downloadEnSrtUrl} download>
+                )}
+                {(exportJob?.outputs?.downloadEnSrtUrl || episode.export?.enSrtUrl) && (
+                  <a className="btn btn-xs" href={exportJob?.outputs?.downloadEnSrtUrl || episode.export?.enSrtUrl} download>
                     <Download size={12} /> EN .SRT
                   </a>
-                </div>
-              )}
+                )}
+              </div>
             </div>
           )}
         </div>

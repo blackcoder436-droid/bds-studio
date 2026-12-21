@@ -14,6 +14,7 @@ import { createDiskStore } from './store.js';
 import { createProjectManager } from './projects.js';
 import { createTemplateManager } from './templates.js';
 import { createEpisodeManager } from './episodes.js';
+import { createYouTubeManager } from './youtube.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -252,6 +253,161 @@ app.delete('/api/episodes/:id', (req, res) => {
   const ok = episodeManager.remove(req.params.id);
   if (!ok) return res.status(404).json({ error: 'Episode not found' });
   res.json({ ok: true });
+});
+
+// Save WYSIWYG 1280x720 Canvas Thumbnail PNG directly to Episode
+app.post('/api/episodes/:id/thumbnail', (req, res) => {
+  try {
+    const ep = episodeManager.get(req.params.id);
+    if (!ep) return res.status(404).json({ error: 'Episode not found' });
+    const dataUrl = String(req.body?.dataUrl || '');
+    const m = dataUrl.match(/^data:image\/(png|jpeg|jpg);base64,(.+)$/i);
+    if (!m) return res.status(400).json({ error: 'Valid base64 dataUrl required' });
+    const ext = m[1].toLowerCase() === 'png' ? 'png' : 'jpg';
+    const thumbDir = path.join(OUTPUTS_DIR, 'thumbs');
+    fs.mkdirSync(thumbDir, { recursive: true });
+    const fname = `${ep.id}_${Date.now()}.${ext}`;
+    fs.writeFileSync(path.join(thumbDir, fname), Buffer.from(m[2], 'base64'));
+    const url = `/outputs/thumbs/${fname}`;
+    const updated = episodeManager.update(ep.id, { thumbnail: { status: 'done', url } });
+    res.json({ ok: true, url, episode: updated });
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
+});
+
+// ===== YOUTUBE AUTO-PUBLISH (OAuth2 + Data API v3) =====
+const youtubeManager = createYouTubeManager(DATA_DIR);
+
+app.get('/api/youtube/status', (req, res) => {
+  const origin = `${req.protocol}://${req.get('host')}`;
+  res.json(youtubeManager.getStatus(origin));
+});
+
+app.get('/api/youtube/auth-url', (req, res) => {
+  try {
+    const origin = `${req.protocol}://${req.get('host')}`;
+    const url = youtubeManager.getAuthUrl(origin);
+    res.json({ ok: true, url });
+  } catch (err) {
+    res.status(400).json({ error: err.message || String(err) });
+  }
+});
+
+app.get('/api/youtube/oauth2callback', async (req, res) => {
+  try {
+    const code = String(req.query.code || '');
+    if (!code) return res.status(400).send('Missing OAuth code');
+    const origin = `${req.protocol}://${req.get('host')}`;
+    const result = await youtubeManager.exchangeCode(code, origin);
+    const chName = result.channel?.title || 'YouTube Channel';
+    res.send(`<!doctype html><html><body style="background:#0b0f14;color:#e2e8f0;font-family:system-ui;padding:40px;text-align:center;">
+      <h2 style="color:#4ade80;">✅ Connected to YouTube: ${chName}</h2>
+      <p>You can close this tab and return to ကြာရိပ်ဓမ္မ Studio.</p>
+      <script>if(window.opener){window.opener.postMessage({type:'yt-connected'},'*');setTimeout(()=>window.close(),1200);}</script>
+    </body></html>`);
+  } catch (err) {
+    res.status(500).send(`YouTube OAuth Error: ${err.message || String(err)}`);
+  }
+});
+
+app.post('/api/youtube/disconnect', (_, res) => {
+  res.json(youtubeManager.disconnect());
+});
+
+app.post('/api/youtube/upload', (req, res) => {
+  const {
+    episodeId = '',
+    title = '',
+    description = '',
+    tags = '',
+    visibility = 'unlisted',
+    categoryId = '22',
+    publishAt = '',
+  } = req.body || {};
+
+  const ep = episodeManager.get(episodeId);
+  if (!ep) return res.status(404).json({ error: 'Episode not found' });
+  const relVideo = ep.export?.videoUrl || '';
+  if (!relVideo) return res.status(400).json({ error: 'Please export the 1080p MP4 video first.' });
+
+  const resolvePublicRel = (rel) => {
+    if (!rel) return '';
+    const clean = rel.replace(/^\/+/, '');
+    if (clean.startsWith('outputs/')) return path.join(OUTPUTS_DIR, clean.slice('outputs/'.length));
+    if (clean.startsWith('uploads/')) return path.join(UPLOADS_DIR, clean.slice('uploads/'.length));
+    return '';
+  };
+
+  const videoPath = resolvePublicRel(relVideo);
+  const thumbnailPath = resolvePublicRel(ep.thumbnail?.url || '');
+  const srtPath = resolvePublicRel(ep.export?.mySrtUrl || '');
+
+  if (!videoPath || !fs.existsSync(videoPath)) {
+    return res.status(404).json({ error: 'Exported MP4 file is missing on server disk. Please re-export.' });
+  }
+
+  const origin = `${req.protocol}://${req.get('host')}`;
+  const jobId = `yt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const jobState = {
+    id: jobId,
+    status: 'uploading',
+    stage: 'Starting YouTube Upload...',
+    progress: 5,
+    outputs: {},
+    meta: { episodeId },
+    error: null,
+  };
+  jobs.set(jobId, jobState);
+  persistJobs();
+  res.json({ jobId });
+
+  (async () => {
+    try {
+      const result = await youtubeManager.uploadEpisode({
+        videoPath,
+        thumbnailPath,
+        srtPath,
+        title: title || ep.youtube?.title || ep.burmeseTitle,
+        description: description || ep.youtube?.description || '',
+        tags: tags || ep.youtube?.tags || '',
+        visibility: visibility || ep.youtube?.visibility || 'unlisted',
+        categoryId,
+        publishAt,
+        fallbackOrigin: origin,
+        onProgress: (pct, stage) => {
+          jobState.progress = pct;
+          jobState.stage = stage;
+          persistJobs();
+        },
+      });
+      jobState.status = 'done';
+      jobState.progress = 100;
+      jobState.stage = `Uploaded to YouTube (${result.visibility})!`;
+      jobState.outputs = result;
+      persistJobs();
+      episodeManager.update(ep.id, {
+        youtube: {
+          title,
+          description,
+          tags,
+          visibility: result.visibility,
+          status: 'uploaded',
+          videoId: result.videoId,
+          videoUrl: result.videoUrl,
+          studioUrl: result.studioUrl,
+          thumbnailSet: result.thumbnailSet,
+          captionUploaded: result.captionUploaded,
+          uploadedAt: Date.now(),
+        },
+      });
+    } catch (err) {
+      jobState.status = 'error';
+      jobState.error = err.message || String(err);
+      jobState.stage = 'YouTube upload failed';
+      persistJobs();
+    }
+  })();
 });
 
 // ===== V3 HARFBUZZ SUBTITLE BURN-IN FRAME VERIFICATION =====

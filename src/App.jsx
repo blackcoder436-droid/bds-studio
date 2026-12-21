@@ -6,6 +6,7 @@ import {
   Sliders,
   Image as ImageIcon,
   Layers,
+  Youtube,
   Cpu,
   Plug,
   X,
@@ -14,6 +15,7 @@ import V3ProductionQueue from './components/V3ProductionQueue';
 import V3AnimationReview from './components/V3AnimationReview';
 import V3UnifiedEditor from './components/V3UnifiedEditor';
 import V3ThumbnailEditor from './components/V3ThumbnailEditor';
+import V3PublishHub from './components/V3PublishHub';
 import V3TemplateEditor from './components/V3TemplateEditor';
 
 export default function App() {
@@ -155,6 +157,7 @@ export default function App() {
             { id: 'anim', label: '1. Animation Review', icon: Film },
             { id: 'editor', label: '2. 3-in-1 Editor', icon: Sliders },
             { id: 'thumbnail', label: '3. Thumbnail', icon: ImageIcon },
+            { id: 'publish', label: '4. Publish (YouTube)', icon: Youtube },
             { id: 'templates', label: 'Templates', icon: Layers },
           ].map((t) => {
             const Icon = t.icon;
@@ -226,11 +229,13 @@ export default function App() {
           onUpdateEpisode={handleUpdateEpisode}
           onBackToQueue={() => setView('queue')}
           onOpenThumbnail={() => setView('thumbnail')}
+          onOpenPublish={() => setView('publish')}
         />
       )}
 
       {view === 'thumbnail' && activeEpisode && (
         <V3ThumbnailEditor
+          episodeId={activeEpisode.id}
           mediaInfo={
             activeEpisode.animation?.file
               ? { filename: activeEpisode.animation.file, url: activeEpisode.animation.url, mediaType: 'video' }
@@ -238,12 +243,26 @@ export default function App() {
           }
           library={library}
           onRefreshLibrary={refreshAll}
+          onSavedToEpisode={(ep) => {
+            if (ep) setEpisodes((prev) => prev.map((x) => (x.id === ep.id ? ep : x)));
+          }}
+          onOpenPublish={() => setView('publish')}
           burmeseTitle={activeEpisode.burmeseTitle}
           setBurmeseTitle={(v) => handleUpdateEpisode(activeEpisode.id, { burmeseTitle: v })}
           englishSubtitle={activeEpisode.englishSubtitle}
           setEnglishSubtitle={(v) => handleUpdateEpisode(activeEpisode.id, { englishSubtitle: v })}
           sayadawName={activeEpisode.sayadawName}
           setSayadawName={(v) => handleUpdateEpisode(activeEpisode.id, { sayadawName: v })}
+        />
+      )}
+
+      {view === 'publish' && activeEpisode && (
+        <V3PublishHub
+          episode={activeEpisode}
+          onUpdateEpisode={handleUpdateEpisode}
+          onOpenEditor={() => setView('editor')}
+          onOpenThumbnail={() => setView('thumbnail')}
+          onRefresh={refreshAll}
         />
       )}
 

@@ -91,6 +91,7 @@ function seedEpisodes() {
       },
       thumbnail: { status: 'pending', url: '' },
       export: { status: 'pending', jobId: '', videoUrl: '', downloadVideoUrl: '', mySrtUrl: '', enSrtUrl: '' },
+      youtube: { status: 'pending', title: '', description: '', tags: '', visibility: 'unlisted', videoId: '', videoUrl: '', studioUrl: '', uploadedAt: null },
       createdAt: now,
       updatedAt: now,
     },
@@ -258,6 +259,7 @@ export function createEpisodeManager(dataDir) {
       },
       thumbnail: { status: 'pending', url: '' },
       export: { status: 'pending', jobId: '', videoUrl: '', downloadVideoUrl: '', mySrtUrl: '', enSrtUrl: '' },
+      youtube: { status: 'pending', title: '', description: '', tags: '', visibility: 'unlisted', videoId: '', videoUrl: '', studioUrl: '', uploadedAt: null },
       createdAt: now,
       updatedAt: now,
     };
@@ -280,6 +282,7 @@ export function createEpisodeManager(dataDir) {
       subtitles: patch.subtitles ? { ...cur.subtitles, ...patch.subtitles } : cur.subtitles,
       thumbnail: patch.thumbnail ? { ...cur.thumbnail, ...patch.thumbnail } : cur.thumbnail,
       export: patch.export ? { ...cur.export, ...patch.export } : cur.export,
+      youtube: patch.youtube ? { ...(cur.youtube || {}), ...patch.youtube } : (cur.youtube || {}),
     };
     state.episodes[idx] = next;
     save();

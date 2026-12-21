@@ -147,9 +147,12 @@ const AI_MOODS = [
 ];
 
 export default function V3ThumbnailEditor({
+  episodeId,
   mediaInfo,
   library,
   onRefreshLibrary,
+  onSavedToEpisode,
+  onOpenPublish,
   burmeseTitle,
   setBurmeseTitle,
   englishSubtitle,
@@ -243,10 +246,38 @@ export default function V3ThumbnailEditor({
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [syncingLib, setSyncingLib] = useState(false);
 
-  // Server HarfBuzz fallback render
+  // Server HarfBuzz fallback render + Save to Episode
   const [serverThumbUrl, setServerThumbUrl] = useState('');
   const [serverDownloadUrl, setServerDownloadUrl] = useState('');
   const [renderingServer, setRenderingServer] = useState(false);
+  const [savingEpisode, setSavingEpisode] = useState(false);
+  const [savedNotice, setSavedNotice] = useState('');
+
+  const handleSaveToEpisode = async () => {
+    if (!episodeId || !bigCanvasRef.current) return;
+    const wasGuides = showGuides;
+    if (wasGuides) setShowGuides(false);
+    setSavingEpisode(true);
+    setSavedNotice('');
+    setTimeout(async () => {
+      try {
+        const dataUrl = bigCanvasRef.current.toDataURL('image/png');
+        const resp = await fetch(`/api/episodes/${episodeId}/thumbnail`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dataUrl }),
+        });
+        const d = await resp.json();
+        if (resp.ok) {
+          setSavedNotice('Saved to Episode! Ready for YouTube Publish.');
+          if (onSavedToEpisode) onSavedToEpisode(d.episode);
+        }
+      } finally {
+        setSavingEpisode(false);
+        if (wasGuides) setShowGuides(true);
+      }
+    }, wasGuides ? 60 : 0);
+  };
 
   // Resolve active background image URL
   const bgSource = useMemo(() => {
@@ -1260,10 +1291,32 @@ export default function V3ThumbnailEditor({
             </div>
           )}
 
-          {/* Bottom Primary Download Button */}
-          <button className="btn btn-gold" style={{ width: '100%', marginTop: 4 }} onClick={handleDownloadCanvasPng}>
-            <Download size={14} /> Download Final 1280×720 PNG (WYSIWYG)
-          </button>
+          {/* Bottom Primary Save to Episode + Download Buttons */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
+            {episodeId && (
+              <button
+                className="btn btn-primary"
+                style={{ width: '100%' }}
+                disabled={savingEpisode}
+                onClick={handleSaveToEpisode}
+              >
+                <CheckCircle2 size={14} /> {savingEpisode ? 'Saving Thumbnail...' : 'Save Thumbnail to Episode (For YouTube Auto-Upload)'}
+              </button>
+            )}
+            {savedNotice && (
+              <div className="row" style={{ justifyContent: 'space-between', fontSize: 11.5, color: '#4ade80' }}>
+                <span>✅ {savedNotice}</span>
+                {onOpenPublish && (
+                  <button className="btn btn-gold btn-xs" onClick={onOpenPublish}>
+                    Next: 4. Publish →
+                  </button>
+                )}
+              </div>
+            )}
+            <button className="btn btn-gold" style={{ width: '100%' }} onClick={handleDownloadCanvasPng}>
+              <Download size={14} /> Download 1280×720 PNG (Local Backup)
+            </button>
+          </div>
         </div>
       </div>
     </div>
