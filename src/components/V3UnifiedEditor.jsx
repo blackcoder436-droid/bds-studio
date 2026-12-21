@@ -58,6 +58,65 @@ export default function V3UnifiedEditor({
   const [exportJob, setExportJob] = useState(null);
   const [exporting, setExporting] = useState(false);
 
+  // 9:16 YouTube Shorts vertical export state
+  const [shortStart, setShortStart] = useState(21);
+  const [shortDur, setShortDur] = useState(45);
+  const [shortCrop, setShortCrop] = useState('right'); // 'right' | 'center' | 'left'
+  const [shortCta, setShortCta] = useState('တရားတော်အပြည့်အစုံ ကြည့်ရန် ⬇');
+  const [shortJob, setShortJob] = useState(null);
+  const [exportingShort, setExportingShort] = useState(false);
+
+  function fmtLongDur(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
+    return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+  }
+
+  const startShortExport = async () => {
+    if (!anim.file || !audio.file) return;
+    setExportingShort(true);
+    setShortJob({ status: 'queued', stage: 'Queued 9:16 Short...', progress: 5 });
+    try {
+      const resp = await fetch('/api/v3/export-short', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioFile: audio.file,
+          mediaFile: anim.file,
+          subtitles: subs,
+          templateId: episode.templateId || templates[0]?.id || '',
+          subtitleStyle: subStyle,
+          startSec: Number(shortStart) || 0,
+          durationSec: Number(shortDur) || 45,
+          cropAlign: shortCrop,
+          ctaText: shortCta,
+          titleSlug: episode.englishSubtitle || episode.id || 'dhamma_short',
+        }),
+      });
+      const d = await resp.json();
+      if (!resp.ok) {
+        setShortJob({ status: 'error', stage: 'Failed', progress: 0, error: d.error || 'Short export failed' });
+        setExportingShort(false);
+        return;
+      }
+      const timer = setInterval(async () => {
+        const jr = await fetch(`/api/jobs/${d.jobId}`);
+        const jd = await jr.json();
+        setShortJob(jd);
+        if (jd.status === 'done' || jd.status === 'error') {
+          clearInterval(timer);
+          setExportingShort(false);
+        }
+      }, 1500);
+    } catch (err) {
+      setShortJob({ status: 'error', stage: 'Error', progress: 0, error: String(err) });
+      setExportingShort(false);
+    }
+  };
+
   const anim = episode.animation || {};
   const audio = episode.audio || {};
   const subs = episode.subtitles?.segments || [];
@@ -602,8 +661,10 @@ export default function V3UnifiedEditor({
                 onChange={(e) => onUpdateEpisode(episode.id, { rounds: Number(e.target.value) })}
               >
                 <option value={1}>1 Round ({fmtTc(duration)})</option>
-                <option value={3}>3 Rounds ({fmtTc(duration * 3)})</option>
-                <option value={9}>9 Rounds ({fmtTc(duration * 9)})</option>
+                <option value={3}>3 Rounds ({fmtLongDur(duration * 3)})</option>
+                <option value={9}>9 Rounds — Watch Hour ({fmtLongDur(duration * 9)})</option>
+                <option value={27}>27 Rounds — ~1 Hour ({fmtLongDur(duration * 27)})</option>
+                <option value={108}>108 Rounds — Long Chanting ({fmtLongDur(duration * 108)})</option>
               </select>
             </div>
             <div style={{ flex: 1 }}>
@@ -851,6 +912,105 @@ export default function V3UnifiedEditor({
               </div>
             </div>
           )}
+
+          {/* 9:16 YOUTUBE SHORTS VERTICAL EXPORT (1080x1920) */}
+          <div className="asset-card" style={{ padding: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className="row" style={{ justifyContent: 'space-between' }}>
+              <strong style={{ fontSize: 12, color: '#22d3ee' }}>9:16 YouTube Shorts Export (1080×1920)</strong>
+              <span style={{ fontSize: 11, color: 'var(--muted)' }}>Vertical Funnel</span>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+              <div>
+                <label className="label">Start (sec)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={Math.max(0, Math.floor(duration - 10))}
+                  className="input"
+                  style={{ padding: '4px 8px', fontSize: 12 }}
+                  value={shortStart}
+                  onChange={(e) => setShortStart(Number(e.target.value) || 0)}
+                />
+              </div>
+              <div>
+                <label className="label">Length</label>
+                <select
+                  className="select"
+                  style={{ padding: '4px 8px', fontSize: 12 }}
+                  value={shortDur}
+                  onChange={(e) => setShortDur(Number(e.target.value))}
+                >
+                  <option value={30}>30 sec</option>
+                  <option value={45}>45 sec</option>
+                  <option value={58}>58 sec (Max)</option>
+                </select>
+              </div>
+              <div>
+                <label className="label">Crop Focus</label>
+                <select
+                  className="select"
+                  style={{ padding: '4px 8px', fontSize: 12 }}
+                  value={shortCrop}
+                  onChange={(e) => setShortCrop(e.target.value)}
+                >
+                  <option value="right">Right (Buddha)</option>
+                  <option value="center">Center</option>
+                  <option value="left">Left</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="label">Last 4.5s CTA Text (Optional)</label>
+              <input
+                className="input"
+                style={{ padding: '4px 8px', fontSize: 12 }}
+                value={shortCta}
+                onChange={(e) => setShortCta(e.target.value)}
+                placeholder="တရားတော်အပြည့်အစုံ ကြည့်ရန် ⬇"
+              />
+            </div>
+
+            <button
+              className="btn btn-xs"
+              style={{ width: '100%', padding: '8px 10px', borderColor: '#22d3ee', color: '#22d3ee' }}
+              disabled={!anim.file || !audio.file || exportingShort}
+              onClick={startShortExport}
+            >
+              <Film size={13} /> {exportingShort ? 'Exporting 9:16 Short...' : `Export 9:16 YouTube Short (${shortDur}s)`}
+            </button>
+
+            {shortJob && (
+              <div style={{ marginTop: 4 }}>
+                <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
+                  <span style={{ fontSize: 11, color: '#22d3ee' }}>{shortJob.stage}</span>
+                  <span style={{ fontSize: 11, fontWeight: 700 }}>{shortJob.progress || 0}%</span>
+                </div>
+                <div className="progress-track">
+                  <div className="progress-fill" style={{ width: `${shortJob.progress || 0}%` }} />
+                </div>
+                {shortJob.error && <div style={{ color: '#fca5a5', fontSize: 11, marginTop: 4 }}>{shortJob.error}</div>}
+                {shortJob.status === 'done' && shortJob.outputs?.finalVideoUrl && (
+                  <div style={{ marginTop: 8, display: 'flex', gap: 10, alignItems: 'center' }}>
+                    <video
+                      key={shortJob.outputs.finalVideoUrl}
+                      src={shortJob.outputs.finalVideoUrl}
+                      controls
+                      playsInline
+                      style={{ width: 120, aspectRatio: '9/16', borderRadius: 6, background: '#000' }}
+                    />
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <span className="pill ok" style={{ fontSize: 11 }}>1080×1920 Short Ready</span>
+                      <a className="btn btn-primary btn-xs" href={shortJob.outputs.downloadVideoUrl} download>
+                        <Download size={12} /> Download 9:16 MP4
+                      </a>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 

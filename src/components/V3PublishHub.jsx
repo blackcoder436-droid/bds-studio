@@ -43,9 +43,11 @@ function buildAutoYouTubeMetadata(ep) {
     chapters = lines.join('\n');
   }
 
-  const title = `${titleMy} ပါဠိတော် (မြန်မာစာတန်းထိုး) | ${sayadaw} | ${titleEn}`;
+  const rounds = Number(ep.rounds) || 1;
+  const roundsLabel = rounds > 1 ? ` (${rounds} ခေါက်)` : '';
+  const title = `${titleMy}${roundsLabel} ပါဠိတော် (မြန်မာစာတန်းထိုး) | ${sayadaw} | ${titleEn}`;
   const description = [
-    `🙏 ${titleMy} ပါဠိတော် — ${sayadaw} ရွတ်ဖတ်ပူဇော်တော်မူအပ်သော တရားတော် (မြန်မာစာတန်းထိုးအပြည့်အစုံ)။`,
+    `🙏 ${titleMy}${roundsLabel} ပါဠိတော် — ${sayadaw} ရွတ်ဖတ်ပူဇော်တော်မူအပ်သော တရားတော် (မြန်မာစာတန်းထိုးအပြည့်အစုံ)။`,
     '',
     'နံနက်အိပ်ရာထ၊ ညအိပ်ရာဝင်ချိန်များတွင် စိတ်အေးချမ်းသာစွာ နာယူကြည်ညို၍ ကုသိုလ်တရား ပွားများနိုင်ကြပါစေ။',
     '',

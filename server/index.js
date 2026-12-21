@@ -627,8 +627,10 @@ app.post('/api/v3/compose', async (req, res) => {
       const H = tpl.output?.height || 1080;
       const fps = tpl.output?.fps || 30;
       const singleDur = (await probeDuration(audioPath)) || 120;
-      const totalRounds = Math.max(1, Math.min(30, Number(rounds) || 1));
+      const totalRounds = Math.max(1, Math.min(108, Number(rounds) || 1));
       const totalDur = singleDur * totalRounds;
+      const useFastRoundLoop = totalRounds > 1;
+      const renderDur = useFastRoundLoop ? singleDur : totalDur;
       const isVideo = /\.(mp4|mov|webm|mkv)$/i.test(mediaPath);
 
       const safeSlug = String(titleSlug).replace(/[^a-zA-Z0-9-_]/g, '_') || 'dhamma';
@@ -656,7 +658,7 @@ app.post('/api/v3/compose', async (req, res) => {
           boxPadding: Number(subOpts.boxPadding) || 22,
           boxRadius: Number(subOpts.boxRadius ?? 16),
           maxCharsPerLine: Number(subOpts.maxCharsPerLine) || 42,
-          rounds: totalRounds,
+          rounds: useFastRoundLoop ? 1 : totalRounds,
           roundDuration: singleDur,
         }),
         'utf8'
@@ -696,19 +698,19 @@ app.post('/api/v3/compose', async (req, res) => {
         }
       }
 
-      // Step 2: Compose 1080p MP4 with HarfBuzz subtitles, fade in/out, -16 LUFS, optional watermark
+      // Step 2: Compose 1080p MP4 (for >1 rounds, render 1 master round then instant -c copy loop!)
       const outName = totalRounds > 1 ? `${safeSlug}_${totalRounds}rounds.mp4` : `${safeSlug}_1080p.mp4`;
       const finalOutPath = path.join(jobDir, outName);
+      const renderTargetPath = useFastRoundLoop ? path.join(jobDir, '_round1_master.mp4') : finalOutPath;
 
-      const fadeIn = Number(tpl.fade?.fadeInSec ?? 1.0);
-      const fadeOut = Number(tpl.fade?.fadeOutSec ?? 1.0);
-      const fadeOutStart = Math.max(0.5, Number((totalDur - fadeOut).toFixed(2)));
+      const fadeIn = useFastRoundLoop ? 0.35 : Number(tpl.fade?.fadeInSec ?? 1.0);
+      const fadeOut = useFastRoundLoop ? 0.35 : Number(tpl.fade?.fadeOutSec ?? 1.0);
+      const fadeOutStart = Math.max(0.5, Number((renderDur - fadeOut).toFixed(2)));
 
       const ffArgs = ['-y'];
       if (isVideo) ffArgs.push('-stream_loop', '-1', '-i', loopSource);
       else ffArgs.push('-loop', '1', '-framerate', String(fps), '-i', loopSource);
 
-      if (totalRounds > 1) ffArgs.push('-stream_loop', String(totalRounds - 1));
       ffArgs.push('-i', audioPath);
 
       const wm = tpl.watermark || {};
@@ -755,7 +757,7 @@ app.post('/api/v3/compose', async (req, res) => {
         '-filter_complex', filterParts.join(';'),
         '-map', '[vout]',
         '-map', '[aout]',
-        '-t', String(Number(totalDur.toFixed(2))),
+        '-t', String(Number(renderDur.toFixed(2))),
         '-c:v', 'libx264',
         '-profile:v', 'high',
         '-level', '4.1',
@@ -771,20 +773,38 @@ app.post('/api/v3/compose', async (req, res) => {
         '-ac', '2',
         '-b:a', tpl.output?.audioBitrate || '160k',
         '-movflags', '+faststart',
-        finalOutPath
+        renderTargetPath
       );
 
-      jobState.stage = `Composing ${W}x${H} H.264 (${lufs} LUFS, HarfBuzz Subtitles)...`;
+      jobState.stage = useFastRoundLoop
+        ? `Rendering Master Round 1 (${W}x${H}, ${lufs} LUFS) for ${totalRounds}x fast-loop...`
+        : `Composing ${W}x${H} H.264 (${lufs} LUFS, HarfBuzz Subtitles)...`;
       persistJobs();
 
       await runFfmpeg(
         ffArgs,
         (pct) => {
-          jobState.progress = Math.min(98, 18 + Math.round(pct * 0.8));
+          jobState.progress = Math.min(useFastRoundLoop ? 88 : 98, 18 + Math.round(pct * (useFastRoundLoop ? 0.7 : 0.8)));
           persistJobs();
         },
-        totalDur
+        renderDur
       );
+
+      // Step 3 (Fast-Loop): Assemble 9x / 27x / 108x via instant stream-copy (no re-encoding!)
+      if (useFastRoundLoop) {
+        jobState.stage = `Fast-assembling ${totalRounds} Rounds (${Math.round(totalDur / 60)} min) via stream-copy...`;
+        jobState.progress = 92;
+        persistJobs();
+        await runFfmpeg([
+          '-y',
+          '-stream_loop', String(totalRounds - 1),
+          '-i', renderTargetPath,
+          '-c', 'copy',
+          '-movflags', '+faststart',
+          finalOutPath,
+        ]);
+        try { fs.unlinkSync(renderTargetPath); } catch {}
+      }
 
       if (loopSource !== mediaPath && fs.existsSync(loopSource)) {
         try { fs.unlinkSync(loopSource); } catch {}
@@ -817,6 +837,217 @@ app.post('/api/v3/compose', async (req, res) => {
       jobState.status = 'error';
       jobState.error = err.message || String(err);
       jobState.stage = 'Failed';
+      persistJobs();
+    }
+  })();
+});
+
+// ===== V3 SHORTS 9:16 VERTICAL EXPORT (1080x1920) =====
+app.post('/api/v3/export-short', async (req, res) => {
+  const {
+    audioFile,
+    mediaFile,
+    subtitles = [],
+    templateId = '',
+    subtitleStyle = null,
+    startSec = 0,
+    durationSec = 45,
+    cropAlign = 'right', // 'right' | 'center' | 'left'
+    ctaText = '',
+    titleSlug = 'dhamma_short',
+  } = req.body || {};
+
+  if (!audioFile || !mediaFile) {
+    return res.status(400).json({ error: 'Both audioFile and mediaFile are required.' });
+  }
+  const audioPath = path.join(UPLOADS_DIR, path.basename(audioFile));
+  const mediaPath = path.join(UPLOADS_DIR, path.basename(mediaFile));
+  if (!fs.existsSync(audioPath) || !fs.existsSync(mediaPath)) {
+    return res.status(404).json({ error: 'Uploaded audio or animation file not found.' });
+  }
+
+  const tpl = (templateId && templateManager.get(templateId)) || templateManager.list()[0];
+  const jobId = `short-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const jobDir = path.join(OUTPUTS_DIR, jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
+
+  const jobState = {
+    id: jobId,
+    status: 'queued',
+    stage: 'Queued 9:16 YouTube Short...',
+    progress: 5,
+    outputs: {},
+    meta: {},
+    error: null,
+  };
+  jobs.set(jobId, jobState);
+  persistJobs();
+  res.json({ jobId });
+
+  (async () => {
+    try {
+      jobState.status = 'composing';
+      const W = 1080;
+      const H = 1920;
+      const fps = 30;
+      const fullAudioDur = (await probeDuration(audioPath)) || 60;
+      const clipStart = Math.max(0, Math.min(fullAudioDur - 5, Number(startSec) || 0));
+      const clipDur = Math.max(10, Math.min(59, Number(durationSec) || 45, fullAudioDur - clipStart));
+      const isVideo = /\.(mp4|mov|webm|mkv)$/i.test(mediaPath);
+
+      // Slice & shift subtitles to [0, clipDur]
+      const slicedSubs = [];
+      for (const s of subtitles || []) {
+        const st = Number(s.start) || 0;
+        const en = Number(s.end) || 0;
+        if (en <= clipStart || st >= clipStart + clipDur) continue;
+        const newSt = Math.max(0, st - clipStart);
+        const newEn = Math.min(clipDur, en - clipStart);
+        if (newEn - newSt >= 0.25) {
+          slicedSubs.push({
+            start: Number(newSt.toFixed(2)),
+            end: Number(newEn.toFixed(2)),
+            pali: s.pali ?? s.text ?? '',
+          });
+        }
+      }
+      if (ctaText && String(ctaText).trim() && clipDur >= 10) {
+        slicedSubs.push({
+          start: Number((clipDur - 4.5).toFixed(2)),
+          end: Number((clipDur - 0.3).toFixed(2)),
+          pali: String(ctaText).trim(),
+        });
+      }
+
+      const safeSlug = String(titleSlug).replace(/[^a-zA-Z0-9-_]/g, '_') || 'dhamma_short';
+      const subOpts = { ...(tpl.subtitle || {}), ...(subtitleStyle || {}) };
+      const assPath = path.join(jobDir, 'short_my.ass');
+      fs.writeFileSync(
+        assPath,
+        generateAssContent(slicedSubs, {
+          width: W,
+          height: H,
+          fontName: subOpts.fontName || '',
+          fontSize: Math.max(46, Math.min(72, Math.round((Number(subOpts.fontSize) || 64) * 0.85))),
+          lineHeight: Number(subOpts.lineHeight) || 1.35,
+          position: 'bottom',
+          marginV: 380, // clears YouTube Shorts bottom title/UI overlay safely!
+          bold: subOpts.bold !== false,
+          italic: Boolean(subOpts.italic),
+          textColor: subOpts.textColor || '#ffd166',
+          outlineColor: subOpts.outlineColor || '#000000',
+          boxEnabled: subOpts.boxEnabled !== false,
+          boxColor: subOpts.boxColor || '#06070a',
+          boxOpacity: Number(subOpts.boxOpacity ?? 0.62),
+          boxPadding: Math.min(20, Number(subOpts.boxPadding) || 16),
+          boxRadius: Number(subOpts.boxRadius ?? 18),
+          maxCharsPerLine: 22,
+          rounds: 1,
+          roundDuration: clipDur,
+        }),
+        'utf8'
+      );
+
+      const outName = `${safeSlug}_9x16_short.mp4`;
+      const finalOutPath = path.join(jobDir, outName);
+
+      const cropXExpr =
+        cropAlign === 'right'
+          ? 'min(iw-1080\\,max(0\\,iw*0.72-540))'
+          : cropAlign === 'left'
+            ? 'min(iw-1080\\,max(0\\,iw*0.28-540))'
+            : '(iw-1080)/2';
+
+      const ffArgs = ['-y'];
+      if (isVideo) ffArgs.push('-stream_loop', '-1', '-i', mediaPath);
+      else ffArgs.push('-loop', '1', '-framerate', String(fps), '-i', mediaPath);
+
+      ffArgs.push('-ss', String(clipStart), '-t', String(clipDur), '-i', audioPath);
+
+      const wm = tpl.watermark || {};
+      const wmPath = wm.enabled && wm.logoFile ? path.join(UPLOADS_DIR, path.basename(wm.logoFile)) : null;
+      const hasWm = Boolean(wmPath && fs.existsSync(wmPath));
+      if (hasWm) ffArgs.push('-i', wmPath);
+
+      const vChain = [
+        `scale=-2:${H}:flags=lanczos`,
+        `crop=${W}:${H}:${cropXExpr}:0`,
+        `setsar=1,fps=${fps}`,
+      ];
+      if (slicedSubs.length > 0) {
+        vChain.push(`ass='${escapeFfmpegFilterPath(assPath)}'`);
+      }
+      const fadeOutStart = Math.max(1, Number((clipDur - 0.7).toFixed(2)));
+      vChain.push('fade=t=in:st=0:d=0.6', `fade=t=out:st=${fadeOutStart}:d=0.7`);
+
+      const filterParts = [];
+      if (hasWm) {
+        const alpha = Math.max(0.15, Math.min(1, Number(wm.opacity ?? 0.5)));
+        filterParts.push(`[0:v]${vChain.join(',')}[vbase]`);
+        filterParts.push(`[2:v]scale=96:-1,format=rgba,colorchannelmixer=aa=${alpha}[wm]`);
+        filterParts.push(`[vbase][wm]overlay=W-w-36:64:format=auto,format=yuv420p[vout]`);
+      } else {
+        filterParts.push(`[0:v]${vChain.join(',')},format=yuv420p[vout]`);
+      }
+
+      const lufs = Number(tpl.audio?.normalizeLufs ?? -16);
+      filterParts.push(`[1:a]loudnorm=I=${lufs}:TP=-1.5:LRA=11,afade=t=in:st=0:d=0.5,afade=t=out:st=${fadeOutStart}:d=0.7[aout]`);
+
+      ffArgs.push(
+        '-filter_complex', filterParts.join(';'),
+        '-map', '[vout]',
+        '-map', '[aout]',
+        '-t', String(Number(clipDur.toFixed(2))),
+        '-c:v', 'libx264',
+        '-profile:v', 'high',
+        '-level', '4.1',
+        '-preset', 'veryfast',
+        '-crf', '20',
+        '-pix_fmt', 'yuv420p',
+        '-colorspace', 'bt709',
+        '-color_primaries', 'bt709',
+        '-color_trc', 'bt709',
+        '-color_range', 'tv',
+        '-c:a', 'aac',
+        '-ar', '48000',
+        '-ac', '2',
+        '-b:a', '160k',
+        '-movflags', '+faststart',
+        finalOutPath
+      );
+
+      jobState.stage = `Composing 1080×1920 YouTube Short (${Math.round(clipDur)}s)...`;
+      jobState.progress = 20;
+      persistJobs();
+
+      await runFfmpeg(
+        ffArgs,
+        (pct) => {
+          jobState.progress = Math.min(98, 20 + Math.round(pct * 0.78));
+          persistJobs();
+        },
+        clipDur
+      );
+
+      const stat = fs.statSync(finalOutPath);
+      const mp4Rel = `/outputs/${jobId}/${outName}`;
+      jobState.status = 'done';
+      jobState.stage = '9:16 YouTube Short Ready!';
+      jobState.progress = 100;
+      jobState.outputs = {
+        finalVideoUrl: mp4Rel,
+        downloadVideoUrl: `/api/download?file=${encodeURIComponent(mp4Rel)}`,
+      };
+      jobState.meta = {
+        fileSizeBytes: stat.size,
+        durationSec: clipDur,
+        resolution: `${W}x${H}`,
+      };
+      persistJobs();
+    } catch (err) {
+      jobState.status = 'error';
+      jobState.error = err.message || String(err);
+      jobState.stage = 'Short export failed';
       persistJobs();
     }
   })();
