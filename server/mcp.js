@@ -318,7 +318,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'update_episode',
-    description: 'Attach a newly generated animation_id (as a new version for Admin review) or audio_id to an existing episode in the Production Queue.',
+    description: 'Attach a newly generated animation_id, audio_id, reference_text, or directly replace subtitle_segments / subtitle_srt on an existing episode so the Editor UI reflects them immediately.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -326,6 +326,25 @@ const MCP_TOOLS = [
         animation_id: { type: 'string' },
         audio_id: { type: 'string' },
         reference_text: { type: 'string' },
+        subtitle_segments: {
+          type: 'array',
+          description: 'Array of {start, end, text (or pali), en?} to replace the episode subtitles directly.',
+          items: {
+            type: 'object',
+            properties: {
+              start: { type: 'number' },
+              end: { type: 'number' },
+              text: { type: 'string' },
+              pali: { type: 'string' },
+              en: { type: 'string' },
+            },
+            required: ['start', 'end'],
+          },
+        },
+        subtitle_srt: {
+          type: 'string',
+          description: 'Optional raw SRT text to parse and replace the episode subtitles directly.',
+        },
       },
       required: ['episode_id'],
     },
@@ -834,22 +853,16 @@ export function attachMcpEndpoint(app, deps) {
       }
 
       case 'transcribe_audio': {
-        const { audio_id, reference_text = '', max_chars = 60 } = args;
+        const { audio_id, reference_text = '', max_chars = 48 } = args;
         if (!audio_id) throw new Error('audio_id is required.');
         const audioPath = path.join(UPLOADS_DIR, path.basename(audio_id));
         if (!fs.existsSync(audioPath)) throw new Error(`Audio not found: ${audio_id}`);
-
-        if (!checkWhisperAvailable(true)) {
-          throw new Error(
-            'faster-whisper is not installed on this server yet. Install with: pip install faster-whisper (CPU int8, zero API key). Timestamps are never guessed.'
-          );
-        }
 
         const jobId = `trans-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         const jobState = {
           id: jobId,
           status: 'queued',
-          stage: 'Queued local Whisper transcription...',
+          stage: 'Queued V6 phrase-pause forced alignment...',
           progress: 5,
           outputs: {},
           meta: {},
@@ -860,14 +873,14 @@ export function attachMcpEndpoint(app, deps) {
         (async () => {
           try {
             jobState.status = 'running';
-            jobState.stage = `Running faster-whisper (${process.env.WHISPER_MODEL || 'medium'} CPU int8, 30s chunks)...`;
-            jobState.progress = 20;
+            jobState.stage = 'Running V6 phrase-pause (-32dB, 0.18s) + syllable-ratio alignment...';
+            jobState.progress = 25;
             setJob(jobId, jobState);
 
             const result = await runWhisperAlign({
               audioPath,
               referenceText: reference_text,
-              maxChars: Math.max(20, Math.min(80, Number(max_chars) || 60)),
+              maxChars: Math.max(24, Math.min(80, Number(max_chars) || 48)),
               tempDir: OUTPUTS_DIR,
             });
 
@@ -875,6 +888,9 @@ export function attachMcpEndpoint(app, deps) {
               segments: result.segments || [],
               mode: result.mode,
               model: result.model,
+              detected_phrases: result.detected_phrases,
+              max_segment_sec: result.max_segment_sec,
+              max_gap_sec: result.max_gap_sec,
             };
             jobState.meta = {
               durationSec: result.duration,
@@ -882,13 +898,13 @@ export function attachMcpEndpoint(app, deps) {
               resolution: null,
             };
             jobState.status = 'done';
-            jobState.stage = `Transcription complete (${(result.segments || []).length} segments)`;
+            jobState.stage = `Aligned ${(result.segments || []).length} segments (max ${result.max_segment_sec}s, gap ${result.max_gap_sec}s)`;
             jobState.progress = 100;
             setJob(jobId, jobState);
           } catch (err) {
             jobState.status = 'error';
             jobState.error = err.message || String(err);
-            jobState.stage = 'Transcription failed';
+            jobState.stage = 'Alignment failed validation';
             setJob(jobId, jobState);
           }
         })();
@@ -897,7 +913,7 @@ export function attachMcpEndpoint(app, deps) {
           job_id: jobId,
           status: 'queued',
           audio_id,
-          model: process.env.WHISPER_MODEL || 'medium',
+          engine: 'phrase-pause-syllable-v6',
         };
       }
 
@@ -1258,9 +1274,9 @@ export function attachMcpEndpoint(app, deps) {
         const stat = fs.statSync(fullPath);
         const fileName = path.basename(fullPath);
         if (format === 'base64') {
-          if (stat.size > 35 * 1024 * 1024) {
+          if (stat.size > 80 * 1024 * 1024) {
             throw new Error(
-              `File is ${(stat.size / 1024 / 1024).toFixed(1)}MB (>35MB base64 limit). Use format="signed_url".`
+              `File is ${(stat.size / 1024 / 1024).toFixed(1)}MB (>80MB base64 limit). Use format="signed_url".`
             );
           }
           return {
@@ -1428,8 +1444,52 @@ export function attachMcpEndpoint(app, deps) {
             duration: Number(dur.toFixed(2)),
           };
         }
+        if (Array.isArray(args.subtitle_segments)) {
+          const normalized = args.subtitle_segments.map((s, i) => ({
+            id: `mcp-${Date.now()}-${i}`,
+            start: Number(Number(s.start || 0).toFixed(2)),
+            end: Number(Number(s.end || 0).toFixed(2)),
+            pali: String(s.text ?? s.pali ?? '').trim(),
+            en: String(s.en || '').trim(),
+          }));
+          patch.subtitles = {
+            ...(cur.subtitles || {}),
+            status: normalized.length ? 'ready' : 'pending',
+            segments: normalized,
+          };
+        } else if (typeof args.subtitle_srt === 'string' && args.subtitle_srt.includes('-->')) {
+          const toSec = (t) => {
+            const m = t.trim().match(/(\d+):(\d+):(\d+)[,.](\d+)/);
+            if (!m) return 0;
+            return +m[1] * 3600 + +m[2] * 60 + +m[3] + +m[4].padEnd(3, '0').slice(0, 3) / 1000;
+          };
+          const parsed = [];
+          for (const blk of args.subtitle_srt.replace(/\r/g, '').trim().split(/\n\n+/)) {
+            const ls = blk.split('\n').map((l) => l.trim()).filter(Boolean);
+            const ti = ls.findIndex((l) => l.includes('-->'));
+            if (ti === -1) continue;
+            const [a, b] = ls[ti].split('-->');
+            parsed.push({
+              id: `srt-${Date.now()}-${parsed.length}`,
+              start: Number(toSec(a).toFixed(2)),
+              end: Number(toSec(b).toFixed(2)),
+              pali: ls.slice(ti + 1).join(' '),
+              en: '',
+            });
+          }
+          patch.subtitles = {
+            ...(cur.subtitles || {}),
+            status: parsed.length ? 'ready' : 'pending',
+            segments: parsed,
+          };
+        }
         const updated = episodeManager.update(args.episode_id, patch);
-        return { ok: true, episode: updated };
+        return {
+          ok: true,
+          episode_id: updated.id,
+          subtitles_count: updated.subtitles?.segments?.length || 0,
+          episode: updated,
+        };
       }
 
       default:

@@ -82,7 +82,7 @@ const app = express();
 const PORT = process.env.PORT || 3456;
 
 app.use(cors());
-app.use(express.json({ limit: '120mb' }));
+app.use(express.json({ limit: '160mb' }));
 app.use('/uploads', express.static(UPLOADS_DIR));
 app.use('/outputs', express.static(OUTPUTS_DIR));
 
