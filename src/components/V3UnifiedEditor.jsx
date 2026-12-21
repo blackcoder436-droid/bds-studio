@@ -481,7 +481,7 @@ export default function V3UnifiedEditor({
               />
             )}
 
-            {(activeSub?.pali || subs[0]?.pali) && (
+            {(activeSub?.pali || (!isPlaying && currentTime === 0 ? subs[0]?.pali : '')) && (
               <div
                 style={{
                   position: 'absolute',
