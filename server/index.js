@@ -695,18 +695,25 @@ app.get('/api/library', (_, res) => {
   }
 });
 
-// Local faster-whisper transcription + forced alignment for Web UI (ASYNC JOB — zero Cloudflare 524 timeout!)
+// Subtitle Alignment for Web UI: supports fast-waveform (<2s), gemini (~8s), or local whisper (ASYNC JOB)
 app.post('/api/whisper/transcribe', async (req, res) => {
-  const { audioFile, referenceText = '', maxChars = 42 } = req.body || {};
+  const { audioFile, referenceText = '', maxChars = 42, engine = 'fast-rms' } = req.body || {};
   if (!audioFile) return res.status(400).json({ error: 'audioFile is required.' });
   const audioPath = path.join(UPLOADS_DIR, path.basename(audioFile));
   if (!fs.existsSync(audioPath)) return res.status(404).json({ error: 'Audio file not found.' });
 
   const jobId = `trans-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const stageLabel =
+    engine === 'gemini'
+      ? 'Running Gemini 2.5 Flash (~8s)...'
+      : engine === 'fast-rms'
+        ? 'Fast Waveform Vocal Alignment (~1.5s)...'
+        : `Running local Whisper (${process.env.WHISPER_MODEL || 'medium'}, 30s chunks)...`;
+
   const jobState = {
     id: jobId,
     status: 'transcribing',
-    stage: `Running local Whisper (${process.env.WHISPER_MODEL || 'medium'}, 30s chunks)...`,
+    stage: stageLabel,
     progress: 15,
     outputs: {},
     meta: {},
@@ -718,24 +725,45 @@ app.post('/api/whisper/transcribe', async (req, res) => {
 
   (async () => {
     try {
-      const result = await runWhisperAlignForApi({
-        audioPath,
-        referenceText,
-        maxChars,
-        tempDir: OUTPUTS_DIR,
-      });
-      const segments = (result.segments || []).map((s, i) => ({
-        id: `wh-${Date.now()}-${i}`,
-        start: s.start,
-        end: s.end,
-        pali: s.text,
-        en: '',
-      }));
+      let segments = [];
+      let mode = engine;
+      let model = engine;
+      let duration = 0;
+
+      if (engine === 'gemini') {
+        const apiKey = getGeminiKey();
+        if (!apiKey) {
+          throw new Error('GEMINI_API_KEY မထည့်ရသေးပါ (.env မှာ GEMINI_API_KEY ထည့်ပါ သို့မဟုတ် Fast Waveform Align သုံးပါ)။');
+        }
+        const gSubs = await transcribeAudioWithGemini(audioPath, apiKey, referenceText);
+        segments = gSubs;
+        mode = 'gemini-2.5-flash';
+        model = 'gemini-2.5-flash';
+      } else {
+        const result = await runWhisperAlignForApi({
+          audioPath,
+          referenceText,
+          maxChars,
+          tempDir: OUTPUTS_DIR,
+          fastRms: engine === 'fast-rms',
+        });
+        segments = (result.segments || []).map((s, i) => ({
+          id: `wh-${Date.now()}-${i}`,
+          start: s.start,
+          end: s.end,
+          pali: s.text,
+          en: '',
+        }));
+        mode = result.mode;
+        model = result.model;
+        duration = result.duration;
+      }
+
       jobState.status = 'done';
-      jobState.stage = `Aligned ${segments.length} segments (${result.mode})`;
+      jobState.stage = `Aligned ${segments.length} segments (${mode})`;
       jobState.progress = 100;
-      jobState.outputs = { segments, mode: result.mode, model: result.model };
-      jobState.meta = { durationSec: result.duration };
+      jobState.outputs = { segments, mode, model };
+      jobState.meta = { durationSec: duration };
       persistJobs();
     } catch (err) {
       jobState.status = 'error';

@@ -42,6 +42,7 @@ export default function V3UnifiedEditor({
   const [isPlaying, setIsPlaying] = useState(false);
 
   const [refOpen, setRefOpen] = useState(false);
+  const [alignEngine, setAlignEngine] = useState('fast-rms'); // fast-rms (<2s) | gemini (~8s) | whisper
   const [whisperBusy, setWhisperBusy] = useState(false);
   const [whisperStage, setWhisperStage] = useState('');
   const [whisperErr, setWhisperErr] = useState('');
@@ -223,6 +224,7 @@ export default function V3UnifiedEditor({
           audioFile: audio.file,
           referenceText: (episode.referenceText || '').trim(),
           maxChars: 42,
+          engine: alignEngine,
         }),
       });
       const text = await resp.text();
@@ -654,8 +656,18 @@ export default function V3UnifiedEditor({
             <strong style={{ fontSize: 13.5, color: 'var(--gold)' }}>
               Audio Waveform &amp; Subtitle Timing ({subs.length} segments)
             </strong>
+            <select
+              className="select"
+              style={{ width: 'auto', padding: '4px 8px', fontSize: 11.5 }}
+              value={alignEngine}
+              onChange={(e) => setAlignEngine(e.target.value)}
+            >
+              <option value="fast-rms">Fast Waveform Align (~1.5s, 0 API)</option>
+              <option value="gemini">Gemini 2.5 Flash (~8s, Best Myanmar)</option>
+              <option value="whisper">Local Whisper Medium (Offline, Slow CPU)</option>
+            </select>
             <button className="btn btn-primary btn-xs" disabled={!audio.file || whisperBusy} onClick={runWhisper}>
-              <Cpu size={12} /> {whisperBusy ? whisperStage || 'Whisper Aligning...' : 'Run Whisper Forced Alignment'}
+              <Cpu size={12} /> {whisperBusy ? whisperStage || 'Aligning...' : 'Auto-Align Subtitles'}
             </button>
             <button className="btn btn-xs" onClick={() => setRefOpen((v) => !v)}>
               <FileText size={12} /> {refOpen ? 'Hide Reference Text' : 'Edit Reference Text'}

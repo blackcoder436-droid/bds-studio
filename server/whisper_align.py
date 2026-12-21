@@ -218,15 +218,8 @@ def main():
     parser.add_argument("--cache-dir", default=os.environ.get("WHISPER_CACHE_DIR", ""))
     parser.add_argument("--reference-file", default="")
     parser.add_argument("--max-chars", type=int, default=60)
+    parser.add_argument("--fast-rms", action="store_true", help="Align reference_text directly to real-signal 16kHz RMS vocal spans in ~1.5s")
     args = parser.parse_args()
-
-    try:
-        from faster_whisper import WhisperModel
-    except ImportError:
-        sys.stderr.write(
-            "faster-whisper is not installed. Install with: pip install faster-whisper\n"
-        )
-        sys.exit(2)
 
     sr = 16000
     audio_np = load_audio_16k_float32(args.audio, args.ffmpeg)
@@ -236,6 +229,40 @@ def main():
     if args.reference_file and os.path.exists(args.reference_file):
         with open(args.reference_file, "r", encoding="utf-8") as f:
             ref_text = f.read().strip()
+
+    # FAST REAL-SIGNAL MODE (~1.5s on CPU, zero model load): aligns verified reference_text to real vocal onset & breath pauses
+    if args.fast_rms:
+        if not ref_text:
+            sys.stderr.write("reference_text is required for fast waveform alignment.\n")
+            sys.exit(3)
+        ref_lines = split_reference_lines(ref_text, max_chars=args.max_chars)
+        pcm_spans = detect_vocal_spans_from_pcm(audio_np, sr=sr)
+        out_segments = align_reference_to_speech(ref_lines, pcm_spans)
+        ok, reason = validate_segments(out_segments, audio_duration)
+        if not ok:
+            sys.stderr.write(f"{reason}\n")
+            sys.exit(4)
+        print(
+            json.dumps(
+                {
+                    "mode": "fast-waveform-rms",
+                    "model": "rms-vad-16k",
+                    "language": "my",
+                    "duration": audio_duration,
+                    "segments": out_segments,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return
+
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        sys.stderr.write(
+            "faster-whisper is not installed. Install with: pip install faster-whisper\n"
+        )
+        sys.exit(2)
 
     compute_type = os.environ.get("WHISPER_COMPUTE_TYPE", "int8")
     device = os.environ.get("WHISPER_DEVICE", "cpu")
