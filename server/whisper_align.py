@@ -115,77 +115,76 @@ def detect_phrases_ffmpeg(audio_path: str, ffmpeg_bin: str = "ffmpeg", noise_db:
     return phrases, round(total_dur, 2)
 
 
-def align_lines_to_phrases(ref_lines, phrases):
+def merge_intra_phrase_microbreaks(phrases):
     """
-    Maps N reference lines onto M detected phrases using syllable-weighted allocation:
-    - Each phrase receives 1 or 2 lines (or splits proportionally if long) matching syllable counts.
-    - If a trailing closing announcement exists after a large final gap (>2.5s) in the last 12% of audio
-      and excluding it improves phrase-to-line fit, excludes the closing announcement cleanly.
+    Merge micro-breaks inside a single chanted couplet (e.g. a 0.23s hesitation
+    followed by a 0.89s syllable tail) without merging real verse pauses (>=0.35s).
+    """
+    if not phrases:
+        return []
+    merged = [phrases[0]]
+    for s, e in phrases[1:]:
+        ps, pe = merged[-1]
+        gap = s - pe
+        if gap < 0.28 and ((e - s) < 1.8 or (pe - ps) < 1.8) and (e - ps) <= 6.2:
+            merged[-1] = (ps, e)
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def align_lines_to_phrases(ref_lines, phrases, chant_end_sec=None):
+    """
+    Sequential phrase-pause + syllable-ratio alignment:
+    - Merges intra-phrase micro-breaks (<0.28s with short tail).
+    - Classifies each vocal phrase as 1-line (short) or 2-line couplet based on
+      the recording's natural couplet duration (median of phrases >= 3.2s).
+    - Consumes phrases sequentially from start and STOPS as soon as all N
+      reference lines are assigned — NEVER stretches into trailing closing
+      announcements!
     """
     n_lines = len(ref_lines)
     if n_lines == 0 or not phrases:
-        return [], phrases
+        return [], phrases, []
 
-    active_phrases = list(phrases)
-    # Check if there is a separated closing announcement at the tail (gap > 2.2s in final 15%)
-    if len(active_phrases) >= 4:
-        total_end = active_phrases[-1][1]
-        for cut_idx in range(len(active_phrases) - 1, max(1, len(active_phrases) - 4), -1):
-            gap = active_phrases[cut_idx][0] - active_phrases[cut_idx - 1][1]
-            if gap > 2.2 and active_phrases[cut_idx][0] > total_end * 0.85:
-                active_phrases = active_phrases[:cut_idx]
-                break
+    filtered = list(phrases)
+    if chant_end_sec is not None and float(chant_end_sec) > 0:
+        filtered = [(s, e) for s, e in filtered if s < float(chant_end_sec)]
 
-    m = len(active_phrases)
-    # Check if line count vs phrase count is plausibly mappable (0.5x .. 2.5x)
-    if n_lines < max(1, int(m * 0.45)) or n_lines > int(m * 2.6) + 2:
-        return None, active_phrases
+    clean_phrases = merge_intra_phrase_microbreaks(filtered)
+    if not clean_phrases:
+        return None, [], []
+
+    durs = [e - s for s, e in clean_phrases]
+    long_durs = sorted(d for d in durs if d >= 3.2)
+    couplet_ref = long_durs[len(long_durs) // 2] if long_durs else max(durs)
+    single_thresh = min(3.35, couplet_ref * 0.72)
 
     syllables = [count_myanmar_syllables(l) for l in ref_lines]
-    total_syl = sum(syllables)
-    phrase_durs = [e - s for s, e in active_phrases]
-    total_dur = sum(phrase_durs)
-
-    # Distribute lines across phrases using greedy DP / cumulative duration matching
-    # so every phrase gets contiguous lines (1-2 lines typically) and splits by syllable ratio
-    assignments = [[] for _ in range(m)]
-    cum_syl = 0
-    p_cum = []
-    acc = 0.0
-    for d in phrase_durs:
-        acc += d
-        p_cum.append(acc / total_dur)
-
-    p_idx = 0
-    for i, syl in enumerate(syllables):
-        mid_frac = (cum_syl + syl * 0.5) / total_syl
-        while p_idx < m - 1 and mid_frac > p_cum[p_idx]:
-            p_idx += 1
-        assignments[p_idx].append(i)
-        cum_syl += syl
-
-    # Ensure no phrase was skipped if n_lines >= m by borrowing from neighbor with >=2 lines
-    if n_lines >= m:
-        for pi in range(m):
-            if not assignments[pi]:
-                # Borrow from nearest phrase with >= 2 lines
-                if pi > 0 and len(assignments[pi - 1]) >= 2:
-                    assignments[pi].append(assignments[pi - 1].pop())
-                elif pi < m - 1 and len(assignments[pi + 1]) >= 2:
-                    assignments[pi].append(assignments[pi + 1].pop(0))
-
     segments = []
-    for pi, line_indices in enumerate(assignments):
-        if not line_indices:
+    line_idx = 0
+    used_phrases = []
+    unused_trailing = []
+
+    for p_start, p_end in clean_phrases:
+        if line_idx >= n_lines:
+            unused_trailing.append((p_start, p_end))
             continue
-        p_start, p_end = active_phrases[pi]
+
         p_dur = max(0.25, p_end - p_start)
-        group_syls = [syllables[idx] for idx in line_indices]
+        remaining = n_lines - line_idx
+        take = 1 if (p_dur < single_thresh or remaining == 1) else 2
+
+        group_indices = list(range(line_idx, min(n_lines, line_idx + take)))
+        line_idx += len(group_indices)
+        used_phrases.append((p_start, p_end))
+
+        group_syls = [syllables[idx] for idx in group_indices]
         group_total = sum(group_syls)
         cur = p_start
-        for k, idx in enumerate(line_indices):
+        for k, idx in enumerate(group_indices):
             share = p_dur * (group_syls[k] / group_total)
-            nxt = p_end if k == len(line_indices) - 1 else min(p_end, cur + share)
+            nxt = p_end if k == len(group_indices) - 1 else min(p_end, cur + share)
             segments.append({
                 "start": round(cur, 2),
                 "end": round(max(cur + 0.25, nxt), 2),
@@ -193,7 +192,10 @@ def align_lines_to_phrases(ref_lines, phrases):
             })
             cur = nxt
 
-    return segments, active_phrases
+    if line_idx < n_lines:
+        return None, clean_phrases, unused_trailing
+
+    return segments, used_phrases, unused_trailing
 
 
 def validate_segments(segments, audio_duration: float, expected_count: int = 0):
@@ -251,6 +253,7 @@ def main():
     parser.add_argument("--cache-dir", default=os.environ.get("WHISPER_CACHE_DIR", ""))
     parser.add_argument("--reference-file", default="")
     parser.add_argument("--max-chars", type=int, default=48)
+    parser.add_argument("--chant-end-sec", type=float, default=0.0)
     args = parser.parse_args()
 
     ref_text = ""
@@ -258,7 +261,7 @@ def main():
         with open(args.reference_file, "r", encoding="utf-8") as f:
             ref_text = f.read().strip()
 
-    # Primary V6 Engine: Phrase-Pause (-32dB, 0.18s) + Syllable-Ratio Alignment
+    # Primary V6 Engine: Phrase-Pause (-32dB, 0.18s) + Syllable-Ratio Sequential Alignment
     phrases, audio_duration = detect_phrases_ffmpeg(args.audio, args.ffmpeg, noise_db="-32dB", min_silence=0.18)
 
     if not ref_text:
@@ -268,7 +271,9 @@ def main():
         sys.exit(3)
 
     ref_lines = split_reference_lines(ref_text, max_chars=args.max_chars)
-    segments, used_phrases = align_lines_to_phrases(ref_lines, phrases)
+    segments, used_phrases, unused_trailing = align_lines_to_phrases(
+        ref_lines, phrases, chant_end_sec=args.chant_end_sec if args.chant_end_sec > 0 else None
+    )
 
     if segments is None:
         sys.stderr.write(
@@ -290,10 +295,12 @@ def main():
         json.dumps(
             {
                 "mode": "phrase-pause-syllable-v6",
-                "model": "silencedetect(-32dB,0.18s)+syllable-ratio",
+                "model": "silencedetect(-32dB,0.18s)+syllable-ratio-sequential",
                 "language": "my",
                 "duration": audio_duration,
+                "chant_end_sec": segments[-1]["end"],
                 "detected_phrases": len(used_phrases),
+                "ignored_trailing_phrases": len(unused_trailing),
                 "max_segment_sec": max_dur,
                 "max_gap_sec": max_gap,
                 "segments": segments,

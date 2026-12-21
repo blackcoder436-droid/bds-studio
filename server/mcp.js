@@ -32,11 +32,11 @@ export function checkWhisperAvailable(force = false) {
   return cachedWhisperStatus;
 }
 
-export function runWhisperAlignForApi({ audioPath, referenceText, maxChars = 48, tempDir }) {
-  return runWhisperAlign({ audioPath, referenceText, maxChars, tempDir });
+export function runWhisperAlignForApi({ audioPath, referenceText, maxChars = 48, chantEndSec = 0, tempDir }) {
+  return runWhisperAlign({ audioPath, referenceText, maxChars, chantEndSec, tempDir });
 }
 
-function runWhisperAlign({ audioPath, referenceText, maxChars = 48, tempDir }) {
+function runWhisperAlign({ audioPath, referenceText, maxChars = 48, chantEndSec = 0, tempDir }) {
   return new Promise((resolve, reject) => {
     const py = getPythonBin();
     const args = [
@@ -52,6 +52,9 @@ function runWhisperAlign({ audioPath, referenceText, maxChars = 48, tempDir }) {
       '--max-chars',
       String(maxChars),
     ];
+    if (Number(chantEndSec) > 0) {
+      args.push('--chant-end-sec', String(Number(chantEndSec)));
+    }
 
     let refFilePath = '';
     if (referenceText && String(referenceText).trim()) {
@@ -139,18 +142,19 @@ const MCP_TOOLS = [
   {
     name: 'transcribe_audio',
     description:
-      'Start an async local faster-whisper transcription/forced-alignment job (zero API key, prevents MCP timeouts). Returns job_id immediately; poll get_job to retrieve segments [{start, end, text}].',
+      'Start an async V6 phrase-pause (-32dB, 0.18s) + Myanmar syllable-ratio sequential alignment job (zero API key). Stops automatically at chant end (never spreads into closing announcements) and enforces strict <=6s segment / <=3s gap validation. Poll get_job for segments [{start, end, text}].',
     inputSchema: {
       type: 'object',
       properties: {
         audio_id: { type: 'string', description: 'Audio ID returned by upload_audio or list_library.' },
         reference_text: {
           type: 'string',
-          description: 'Optional verified Sutta Pali/Burmese text for forced alignment against real Whisper speech timestamps.',
+          description: 'Verified Sutta Pali/Burmese text (including intro/nidan lines actually chanted in the audio).',
         },
-        max_chars: { type: 'number', description: 'Max characters per subtitle line (default 60).' },
+        max_chars: { type: 'number', description: 'Max characters per subtitle line (default 48).' },
+        chant_end_sec: { type: 'number', description: 'Optional hard cutoff timestamp in seconds where chanting ends.' },
       },
-      required: ['audio_id'],
+      required: ['audio_id', 'reference_text'],
     },
   },
   {
@@ -853,7 +857,7 @@ export function attachMcpEndpoint(app, deps) {
       }
 
       case 'transcribe_audio': {
-        const { audio_id, reference_text = '', max_chars = 48 } = args;
+        const { audio_id, reference_text = '', max_chars = 48, chant_end_sec = 0 } = args;
         if (!audio_id) throw new Error('audio_id is required.');
         const audioPath = path.join(UPLOADS_DIR, path.basename(audio_id));
         if (!fs.existsSync(audioPath)) throw new Error(`Audio not found: ${audio_id}`);
@@ -881,6 +885,7 @@ export function attachMcpEndpoint(app, deps) {
               audioPath,
               referenceText: reference_text,
               maxChars: Math.max(24, Math.min(80, Number(max_chars) || 48)),
+              chantEndSec: Number(chant_end_sec) || 0,
               tempDir: OUTPUTS_DIR,
             });
 
