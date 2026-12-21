@@ -112,8 +112,10 @@ export function generateAssContent(subtitles, options = {}) {
   const primaryColour = hexToAssColor(textColor, 1);
   const backColour = hexToAssColor(boxColor, boxOpacity);
   const borderStyle = boxEnabled ? 3 : 1;
-  // In ASS BorderStyle=3, Outline controls box padding around glyphs (generous padding prevents Myanmar ီ/ု clipping)
-  const outline = boxEnabled ? Math.max(12, Number(boxPadding) || 22) : Math.max(0, Number(outlineWidth) || 3.5);
+  // In ASS BorderStyle=3, Outline controls box padding around glyphs (scale down ~0.55x so Myanmar boxes stay sleek & proportional)
+  const outline = boxEnabled
+    ? Math.max(10, Math.min(26, Math.round((Number(boxPadding) || 22) * 0.55)))
+    : Math.max(0, Number(outlineWidth) || 3.5);
   const outlineColour = boxEnabled ? backColour : hexToAssColor(outlineColor, 1);
   const shadow = boxEnabled ? 0 : 2.5;
   const boldFlag = bold ? 1 : 0;

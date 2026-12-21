@@ -320,6 +320,7 @@ app.post('/api/v3/preview-subtitle-frame', async (req, res) => {
     }
 
     const vf = [
+      'setpts=PTS-STARTPTS',
       'scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1',
       `ass='${escapeFfmpegFilterPath(assPath)}'`,
     ].join(',');
