@@ -262,6 +262,7 @@ app.post('/api/v3/preview-subtitle-frame', async (req, res) => {
       sampleText = 'သုဝစော စဿ မုဒု အနတိမာနီ',
       fontName = '',
       fontSize = 60,
+      lineHeight = 1.35,
       position = 'bottom',
       marginV = 74,
       bold = true,
@@ -274,6 +275,7 @@ app.post('/api/v3/preview-subtitle-frame', async (req, res) => {
       boxColor = '#06070a',
       boxOpacity = 0.68,
       boxPadding = 22,
+      boxRadius = 16,
       frameSec = 1,
     } = req.body || {};
 
@@ -290,6 +292,7 @@ app.post('/api/v3/preview-subtitle-frame', async (req, res) => {
         height: 1080,
         fontName,
         fontSize: Math.max(36, Number(fontSize) || 60),
+        lineHeight: Number(lineHeight) || 1.35,
         position,
         marginV: Number(marginV) || 74,
         bold: Boolean(bold),
@@ -302,7 +305,9 @@ app.post('/api/v3/preview-subtitle-frame', async (req, res) => {
         boxColor,
         boxOpacity: Number(boxOpacity ?? 0.68),
         boxPadding: Number(boxPadding) || 22,
+        boxRadius: Number(boxRadius ?? 16),
         maxCharsPerLine: 42,
+        noFade: true,
       }),
       'utf8'
     );
@@ -480,6 +485,7 @@ app.post('/api/v3/compose', async (req, res) => {
           height: H,
           fontName: subOpts.fontName || '',
           fontSize: Math.max(36, Number(subOpts.fontSize) || 60),
+          lineHeight: Number(subOpts.lineHeight) || 1.35,
           position: subOpts.position || 'bottom',
           marginV: Number(subOpts.marginV) || 74,
           bold: subOpts.bold !== false,
@@ -492,6 +498,7 @@ app.post('/api/v3/compose', async (req, res) => {
           boxColor: subOpts.boxColor || '#06070a',
           boxOpacity: Number(subOpts.boxOpacity ?? 0.68),
           boxPadding: Number(subOpts.boxPadding) || 22,
+          boxRadius: Number(subOpts.boxRadius ?? 16),
           maxCharsPerLine: Number(subOpts.maxCharsPerLine) || 42,
           rounds: totalRounds,
           roundDuration: singleDur,

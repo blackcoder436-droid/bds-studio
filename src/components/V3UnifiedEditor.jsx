@@ -311,6 +311,7 @@ export default function V3UnifiedEditor({
           fontSize: subStyle.fontSize,
           position: subStyle.position,
           marginV: subStyle.marginV,
+          lineHeight: subStyle.lineHeight,
           bold: subStyle.bold,
           italic: subStyle.italic,
           letterSpacing: subStyle.letterSpacing,
@@ -321,6 +322,7 @@ export default function V3UnifiedEditor({
           boxColor: subStyle.boxColor,
           boxOpacity: subStyle.boxOpacity,
           boxPadding: subStyle.boxPadding,
+          boxRadius: subStyle.boxRadius,
           frameSec: 1,
         }),
       });
