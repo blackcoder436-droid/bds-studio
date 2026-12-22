@@ -405,6 +405,7 @@ export function createEpisodeManager(dataDir) {
     if (ep.animation_id === undefined) { ep.animation_id = ep.animation?.file || null; migrated = true; }
     if (ep.produced_by === undefined) { ep.produced_by = null; migrated = true; }
     if (ep.assigned_to === undefined) { ep.assigned_to = null; migrated = true; }
+    if (ep.standard_version_at_claim === undefined) { ep.standard_version_at_claim = null; migrated = true; }
     if (ep.needs_attention === undefined) { ep.needs_attention = false; migrated = true; }
     if (!Array.isArray(ep.production_logs)) { ep.production_logs = []; migrated = true; }
   }
@@ -494,6 +495,61 @@ export function createEpisodeManager(dataDir) {
 
   if (migrated) store.write(state);
 
+  // Singleton Global Production Standard (data/production_standard.json)
+  // Auto-seed from ep-1797882412058-38q (or any episode with Master Brain's long v6 standard) if not yet saved
+  const stdStore = createDiskStore(path.join(dataDir, 'production_standard.json'), null);
+  let prodStandard = stdStore.read();
+  if (!prodStandard || !prodStandard.standard_text) {
+    const seedEp =
+      state.episodes.find((e) => e.id === 'ep-1797882412058-38q' && e.scene_spec?.standard) ||
+      state.episodes.find((e) => (e.scene_spec?.standard || '').length > 300) ||
+      null;
+    const initialText = String(seedEp?.scene_spec?.standard || DEFAULT_SCENE_STANDARD).trim();
+    const verMatch = initialText.match(/PRODUCTION STANDARD\s+(v[\d.]+)/i);
+    prodStandard = {
+      version: verMatch ? verMatch[1] : 'v6',
+      updated_at: new Date().toISOString(),
+      updated_by: 'master-brain',
+      standard_text: initialText,
+      history: [],
+    };
+    stdStore.write(prodStandard);
+  }
+
+  function getProductionStandard() {
+    return {
+      version: prodStandard.version,
+      updated_at: prodStandard.updated_at,
+      updated_by: prodStandard.updated_by || 'master-brain',
+      standard_text: prodStandard.standard_text,
+      history: Array.isArray(prodStandard.history) ? prodStandard.history : [],
+    };
+  }
+
+  function updateProductionStandard({ version, standard_text, updated_by = 'user' } = {}) {
+    const ver = String(version || '').trim();
+    const text = String(standard_text || '').trim();
+    if (!ver) return { ok: false, reason: 'version_required' };
+    if (!text) return { ok: false, reason: 'standard_text_required' };
+
+    const prevEntry = {
+      version: prodStandard.version,
+      updated_at: prodStandard.updated_at,
+      updated_by: prodStandard.updated_by || 'master-brain',
+      standard_text: prodStandard.standard_text,
+    };
+    const nextHistory = [prevEntry, ...(Array.isArray(prodStandard.history) ? prodStandard.history : [])].slice(0, 50);
+    prodStandard = {
+      version: ver,
+      updated_at: new Date().toISOString(),
+      updated_by: String(updated_by || 'user').trim(),
+      standard_text: text,
+      history: nextHistory,
+    };
+    stdStore.write(prodStandard);
+    return { ok: true, production_standard: getProductionStandard() };
+  }
+
   const STALE_MS = 30 * 60 * 1000;
   const OWNER_STALE_MS = 2 * 60 * 60 * 1000;
   const MAX_ATTEMPTS = 3;
@@ -510,6 +566,7 @@ export function createEpisodeManager(dataDir) {
       ...(extra.action ? { action: extra.action } : {}),
       ...(extra.reason ? { reason: extra.reason } : {}),
       ...(extra.previous_owner ? { previous_owner: extra.previous_owner } : {}),
+      ...(extra.standard_version ? { standard_version: extra.standard_version } : {}),
       note: String(note || ''),
     });
     if (ep.production_logs.length > 30) {
@@ -587,15 +644,20 @@ export function createEpisodeManager(dataDir) {
       };
     }
     const nowIso = new Date().toISOString();
+    const curStdVer = prodStandard?.version || 'v6';
     ep.production_status = 'claimed';
     ep.claimed_by = acc;
     ep.claimed_at = nowIso;
     ep.heartbeat_at = nowIso;
+    ep.standard_version_at_claim = curStdVer;
     ep.attempt_count = (ep.attempt_count || 0) + 1;
     ep.updatedAt = Date.now();
-    appendLog(ep, 'pending', 'claimed', acc, `attempt #${ep.attempt_count}`);
+    appendLog(ep, 'pending', 'claimed', acc, `attempt #${ep.attempt_count} (standard ${curStdVer})`, {
+      action: 'claimed',
+      standard_version: curStdVer,
+    });
     save();
-    return { ok: true, episode: ep };
+    return { ok: true, standard_version_at_claim: curStdVer, episode: ep };
   }
 
   function heartbeat(id, accountLabel) {
@@ -866,6 +928,7 @@ export function createEpisodeManager(dataDir) {
       animation_id: payload.animationFile || null,
       produced_by: null,
       assigned_to: null,
+      standard_version_at_claim: null,
       needs_attention: false,
       production_logs: [],
       scene_spec: normalizeSceneSpec(payload.scene_spec, titleMm, titleEn),
@@ -1064,5 +1127,7 @@ export function createEpisodeManager(dataDir) {
     releaseOwner,
     submitRevision,
     approveEpisode,
+    getProductionStandard,
+    updateProductionStandard,
   };
 }

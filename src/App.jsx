@@ -28,14 +28,16 @@ export default function App() {
   const [activeEpisodeId, setActiveEpisodeId] = useState('');
   const [templates, setTemplates] = useState([]);
   const [activeTemplateId, setActiveTemplateId] = useState('');
+  const [productionStandard, setProductionStandard] = useState(null);
 
   const refreshAll = useCallback(async () => {
     try {
-      const [hR, lR, eR, tR] = await Promise.all([
+      const [hR, lR, eR, tR, sR] = await Promise.all([
         fetch('/api/health').then((r) => r.json()),
         fetch('/api/library').then((r) => r.json()),
         fetch('/api/episodes').then((r) => r.json()),
         fetch('/api/templates').then((r) => r.json()),
+        fetch('/api/production-standard').then((r) => r.json()),
       ]);
       setHealth(hR);
       if (lR.animations) setLibrary(lR);
@@ -47,8 +49,24 @@ export default function App() {
         setTemplates(tR.templates);
         setActiveTemplateId((cur) => cur || tR.templates[0].id);
       }
+      if (sR?.production_standard) {
+        setProductionStandard(sR.production_standard);
+      }
     } catch {}
   }, []);
+
+  const handleSaveProductionStandard = async ({ version, standard_text }) => {
+    const resp = await fetch('/api/production-standard', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version, standard_text, updated_by: 'user' }),
+    });
+    const d = await resp.json();
+    if (resp.ok && d.production_standard) {
+      setProductionStandard(d.production_standard);
+    }
+    return d;
+  };
 
   useEffect(() => {
     refreshAll();
@@ -190,6 +208,8 @@ export default function App() {
       {view === 'queue' && (
         <V3ProductionQueue
           episodes={episodes}
+          productionStandard={productionStandard}
+          onSaveProductionStandard={handleSaveProductionStandard}
           onRefresh={refreshAll}
           onCreateEpisode={handleCreateEpisode}
           onUpdateEpisode={handleUpdateEpisode}
@@ -212,6 +232,7 @@ export default function App() {
       {view === 'anim' && activeEpisode && (
         <V3AnimationReview
           episode={activeEpisode}
+          productionStandard={productionStandard}
           library={library}
           onRefresh={refreshAll}
           onUpdateEpisode={handleUpdateEpisode}

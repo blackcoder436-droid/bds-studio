@@ -300,8 +300,28 @@ const MCP_TOOLS = [
   {
     name: 'list_episodes',
     description:
-      'List all scheduled Dhamma production queue episodes, including full scene_spec (place, time_of_day, colour, key_motion, thumbnail_text_mm/en, standard) and production_status (pending | claimed | uploaded | approved | redo). Production accounts should read scene_spec directly from here and skip episodes already claimed/uploaded/approved.',
+      'List all scheduled Dhamma production queue episodes AND the global production_standard (version + standard_text). Production accounts MUST read production_standard (version + standard_text) before claiming/generating; scene_spec is per-episode, production_standard is global and overrides older copies. Skip episodes already claimed/uploaded/approved or assigned_to another owner.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'get_production_standard',
+    description:
+      'Read-only: return the current global Studio production_standard (version, updated_at, updated_by, standard_text) and version history.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'update_production_standard',
+    description:
+      'Update the global Studio production_standard (Master Brain / admin only). Requires a new version string (e.g. "v7") and full standard_text (no truncation, 10,000+ chars supported). Previous version is automatically archived to history.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        version: { type: 'string', description: 'New standard version label, e.g. v6.1 or v7' },
+        standard_text: { type: 'string', description: 'Full untruncated production standard text.' },
+        updated_by: { type: 'string', description: 'Author label (default: master-brain).' },
+      },
+      required: ['version', 'standard_text'],
+    },
   },
   {
     name: 'create_episode',
@@ -1461,7 +1481,14 @@ export function attachMcpEndpoint(app, deps) {
       }
 
       case 'list_episodes': {
+        const std = episodeManager.getProductionStandard();
         return {
+          production_standard: {
+            version: std.version,
+            updated_at: std.updated_at,
+            updated_by: std.updated_by,
+            standard_text: std.standard_text,
+          },
           episodes: episodeManager.list().map((e) => ({
             id: e.id,
             slot_time: e.slotTime,
@@ -1481,6 +1508,7 @@ export function attachMcpEndpoint(app, deps) {
             animation_id: e.animation_id || e.animation?.file || null,
             produced_by: e.produced_by || null,
             assigned_to: e.assigned_to || null,
+            standard_version_at_claim: e.standard_version_at_claim || null,
             scene_spec: e.scene_spec || null,
             animation_status: e.animation?.status,
             animation_file: e.animation?.file,
@@ -1491,6 +1519,28 @@ export function attachMcpEndpoint(app, deps) {
             production_logs: (e.production_logs || []).slice(-5),
           })),
         };
+      }
+
+      case 'get_production_standard': {
+        const std = episodeManager.getProductionStandard();
+        return {
+          version: std.version,
+          updated_at: std.updated_at,
+          updated_by: std.updated_by,
+          standard_text: std.standard_text,
+          history_count: std.history.length,
+          history: std.history,
+        };
+      }
+
+      case 'update_production_standard': {
+        const res = episodeManager.updateProductionStandard({
+          version: args.version,
+          standard_text: args.standard_text,
+          updated_by: args.updated_by || 'master-brain',
+        });
+        if (!res.ok) throw new Error(`Failed to update production standard: ${res.reason}`);
+        return res;
       }
 
       case 'claim_episode': {

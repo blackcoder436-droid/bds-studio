@@ -21,6 +21,7 @@ function minsAgo(iso) {
 
 export default function V3AnimationReview({
   episode,
+  productionStandard,
   library,
   onRefresh,
   onUpdateEpisode,
@@ -214,6 +215,17 @@ export default function V3AnimationReview({
           <span className="pill" style={{ fontSize: 11 }}>
             Attempt {episode.attempt_count || 0}
           </span>
+          <span
+            className="pill"
+            style={{ fontSize: 11, borderColor: 'rgba(245, 194, 107, 0.45)', color: 'var(--gold)' }}
+          >
+            Standard: {productionStandard?.version || 'v6'}
+          </span>
+          {episode.standard_version_at_claim && (
+            <span className="pill" style={{ fontSize: 11, color: '#93c5fd', borderColor: 'rgba(59,130,246,0.45)' }}>
+              Claimed w/ {episode.standard_version_at_claim}
+            </span>
+          )}
         </div>
 
         <button className="btn btn-xs" onClick={onRefresh} title="Auto-refreshes every 30s">

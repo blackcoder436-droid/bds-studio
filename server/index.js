@@ -273,8 +273,21 @@ app.get('/api/production-queue/status', (req, res) => {
 
   res.json({
     generated_at: new Date().toISOString(),
+    standard_version: episodeManager.getProductionStandard().version,
     episodes,
   });
+});
+
+// Global Production Standard REST endpoints (Studio UI)
+app.get('/api/production-standard', (_, res) => {
+  res.json({ production_standard: episodeManager.getProductionStandard() });
+});
+
+app.put('/api/production-standard', (req, res) => {
+  const { version, standard_text, updated_by = 'user' } = req.body || {};
+  const result = episodeManager.updateProductionStandard({ version, standard_text, updated_by });
+  if (!result.ok) return res.status(400).json(result);
+  res.json(result);
 });
 
 app.get('/api/episodes', (_, res) => {

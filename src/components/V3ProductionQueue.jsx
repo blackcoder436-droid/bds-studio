@@ -16,6 +16,9 @@ import {
   RotateCcw,
   Unlock,
   AlertTriangle,
+  FileText,
+  History,
+  Save,
 } from 'lucide-react';
 
 function minsAgo(iso) {
@@ -26,6 +29,8 @@ function minsAgo(iso) {
 
 export default function V3ProductionQueue({
   episodes,
+  productionStandard,
+  onSaveProductionStandard,
   onRefresh,
   onCreateEpisode,
   onUpdateEpisode,
@@ -36,6 +41,11 @@ export default function V3ProductionQueue({
 }) {
   const [filter, setFilter] = useState('all'); // all | pending | claimed | uploaded | approved | attention
   const [addOpen, setAddOpen] = useState(false);
+  const [stdOpen, setStdOpen] = useState(false);
+  const [stdVersionInput, setStdVersionInput] = useState('');
+  const [stdTextInput, setStdTextInput] = useState('');
+  const [stdSaving, setStdSaving] = useState(false);
+  const [selectedHistoryIdx, setSelectedHistoryIdx] = useState(-1);
   const [newTitle, setNewTitle] = useState('');
   const [newEn, setNewEn] = useState('');
   const [newSayadaw, setNewSayadaw] = useState('မင်းကွန်းတိပိဋကဓရ ဆရာတော်ဘုရားကြီး');
@@ -133,6 +143,36 @@ export default function V3ProductionQueue({
     }
   };
 
+  const openStandardEditor = () => {
+    if (!stdOpen && productionStandard) {
+      setStdTextInput(productionStandard.standard_text || '');
+      const m = String(productionStandard.version || 'v6').match(/^v(\d+)(?:\.(\d+))?$/i);
+      const nextVer = m ? `v${Number(m[1]) + 1}` : `${productionStandard.version || 'v6'}.1`;
+      setStdVersionInput(nextVer);
+      setSelectedHistoryIdx(-1);
+    }
+    setStdOpen((v) => !v);
+  };
+
+  const handleSaveStandard = async () => {
+    if (!stdVersionInput.trim() || !stdTextInput.trim() || !onSaveProductionStandard) return;
+    setStdSaving(true);
+    try {
+      const res = await onSaveProductionStandard({
+        version: stdVersionInput.trim(),
+        standard_text: stdTextInput.trim(),
+      });
+      if (res?.ok) {
+        showNotice(`Global Production Standard updated to ${res.production_standard.version} — all production accounts will read this on next claim.`);
+        setStdOpen(false);
+      } else {
+        showNotice(`Error saving standard: ${res?.reason || 'unknown'}`);
+      }
+    } finally {
+      setStdSaving(false);
+    }
+  };
+
   const handleAdd = async (e) => {
     e.preventDefault();
     if (!newTitle.trim()) return;
@@ -217,6 +257,9 @@ export default function V3ProductionQueue({
           >
             <Bot size={13} /> {bulkBusy ? 'Queueing...' : `AI Auto-Produce All Pending (Max ${dailyCap})`}
           </button>
+          <button className="btn btn-xs" onClick={openStandardEditor} style={{ borderColor: 'var(--gold)', color: 'var(--gold)' }}>
+            <FileText size={12} /> Standard: {productionStandard?.version || 'v6'}
+          </button>
           <button className="btn btn-primary btn-xs" onClick={() => setAddOpen((v) => !v)}>
             <Plus size={13} /> Add Slot
           </button>
@@ -239,6 +282,95 @@ export default function V3ProductionQueue({
           }}
         >
           🤖 {notice}
+        </div>
+      )}
+
+      {/* Global Production Standard Editor + Version History (Section 4) */}
+      {stdOpen && productionStandard && (
+        <div className="card" style={{ marginBottom: 14, borderColor: 'rgba(245, 194, 107, 0.5)' }}>
+          <div className="row" style={{ justifyContent: 'space-between', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
+            <div>
+              <strong style={{ fontSize: 14, color: 'var(--gold)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                <FileText size={15} /> Global Production Standard ({productionStandard.version})
+              </strong>
+              <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 2 }}>
+                Updated by <strong>{productionStandard.updated_by}</strong> •{' '}
+                {productionStandard.updated_at ? new Date(productionStandard.updated_at).toLocaleString() : ''} •{' '}
+                {(stdTextInput || '').length.toLocaleString()} chars (No truncation — up to 10,000+ chars)
+              </div>
+            </div>
+            <button className="btn btn-xs" onClick={() => setStdOpen(false)}>Close</button>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1.5fr 0.7fr', gap: 14, alignItems: 'start' }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <textarea
+                className="textarea"
+                rows={12}
+                value={stdTextInput}
+                onChange={(e) => setStdTextInput(e.target.value)}
+                style={{ fontSize: 12, lineHeight: 1.55, fontFamily: 'monospace' }}
+                placeholder="Global Production Standard text..."
+              />
+              <div className="row" style={{ gap: 8 }}>
+                <div style={{ width: 130 }}>
+                  <input
+                    className="input"
+                    value={stdVersionInput}
+                    onChange={(e) => setStdVersionInput(e.target.value)}
+                    placeholder="New version (e.g. v7)"
+                  />
+                </div>
+                <button
+                  className="btn btn-gold btn-xs"
+                  disabled={stdSaving || !stdVersionInput.trim() || !stdTextInput.trim()}
+                  onClick={handleSaveStandard}
+                  style={{ padding: '7px 14px' }}
+                >
+                  <Save size={13} /> {stdSaving ? 'Saving...' : `Save as ${stdVersionInput || 'New Version'}`}
+                </button>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <strong style={{ fontSize: 12.5, display: 'flex', alignItems: 'center', gap: 5 }}>
+                <History size={13} color="#22d3ee" /> Version History ({(productionStandard.history || []).length})
+              </strong>
+              {(productionStandard.history || []).length === 0 ? (
+                <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                  No archived versions yet. Saving a new version archives the current one here.
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 260, overflowY: 'auto' }}>
+                  {productionStandard.history.map((h, i) => (
+                    <button
+                      key={`${h.version}-${i}`}
+                      className={`btn btn-xs ${selectedHistoryIdx === i ? 'btn-primary' : ''}`}
+                      style={{ justifyContent: 'space-between', textAlign: 'left' }}
+                      onClick={() => setSelectedHistoryIdx(selectedHistoryIdx === i ? -1 : i)}
+                    >
+                      <span><strong>{h.version}</strong> ({h.updated_by})</span>
+                      <span style={{ fontSize: 10.5, opacity: 0.8 }}>{(h.standard_text || '').length} ch</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {selectedHistoryIdx >= 0 && productionStandard.history?.[selectedHistoryIdx] && (
+                <div style={{ marginTop: 4 }}>
+                  <div style={{ fontSize: 11, color: 'var(--gold)', marginBottom: 4 }}>
+                    Archived {productionStandard.history[selectedHistoryIdx].version} ({new Date(productionStandard.history[selectedHistoryIdx].updated_at).toLocaleString()}):
+                  </div>
+                  <textarea
+                    className="textarea"
+                    rows={6}
+                    readOnly
+                    value={productionStandard.history[selectedHistoryIdx].standard_text}
+                    style={{ fontSize: 11, lineHeight: 1.45 }}
+                  />
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )}
 
