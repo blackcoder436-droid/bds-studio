@@ -299,12 +299,14 @@ const MCP_TOOLS = [
   },
   {
     name: 'list_episodes',
-    description: 'List all scheduled Dhamma production queue episodes (with approval, animation, audio, subtitle, and export statuses).',
+    description:
+      'List all scheduled Dhamma production queue episodes, including full scene_spec (place, time_of_day, colour, key_motion, thumbnail_text_mm/en, standard) and production_status (pending | claimed | uploaded | approved | redo). Production accounts should read scene_spec directly from here and skip episodes already claimed/uploaded/approved.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'create_episode',
-    description: 'Add a new Dhamma video episode to the Production Queue (e.g. scheduled by Muse AI for Admin review & approval).',
+    description:
+      'Add a new Dhamma video episode to the Production Queue with optional scene_spec and production_status (pending | claimed | uploaded | approved | redo).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -316,17 +318,54 @@ const MCP_TOOLS = [
         reference_text: { type: 'string' },
         animation_id: { type: 'string', description: 'Optional animation_id already uploaded.' },
         audio_id: { type: 'string', description: 'Optional audio_id already uploaded.' },
+        production_status: {
+          type: 'string',
+          enum: ['pending', 'claimed', 'uploaded', 'approved', 'redo'],
+          description: 'Multi-account production lock status (default: pending, or uploaded if animation_id is supplied).',
+        },
+        scene_spec: {
+          type: 'object',
+          description: 'Master Brain visual scene specification for production accounts to generate clean 10s loop animations without user relay.',
+          properties: {
+            place: { type: 'string' },
+            time_of_day: { type: 'string' },
+            colour: { type: 'string' },
+            key_motion: { type: 'string' },
+            thumbnail_text_mm: { type: 'string' },
+            thumbnail_text_en: { type: 'string' },
+            standard: { type: 'string' },
+          },
+        },
       },
       required: ['burmese_title'],
     },
   },
   {
     name: 'update_episode',
-    description: 'Attach a newly generated animation_id, audio_id, reference_text, or directly replace subtitle_segments / subtitle_srt on an existing episode so the Editor UI reflects them immediately.',
+    description:
+      'Update an existing episode: claim/change production_status (pending | claimed | uploaded | approved | redo), set/update scene_spec, attach animation_id (auto-sets production_status=uploaded), attach audio_id, reference_text, or replace subtitle_segments / subtitle_srt.',
     inputSchema: {
       type: 'object',
       properties: {
         episode_id: { type: 'string' },
+        production_status: {
+          type: 'string',
+          enum: ['pending', 'claimed', 'uploaded', 'approved', 'redo'],
+          description: 'Set to "claimed" before generating animation to prevent duplicate work across accounts; attaching animation_id auto-sets "uploaded"; Master Brain sets "approved" or "redo".',
+        },
+        scene_spec: {
+          type: 'object',
+          description: 'Optional scene_spec fields to set or merge on this episode.',
+          properties: {
+            place: { type: 'string' },
+            time_of_day: { type: 'string' },
+            colour: { type: 'string' },
+            key_motion: { type: 'string' },
+            thumbnail_text_mm: { type: 'string' },
+            thumbnail_text_en: { type: 'string' },
+            standard: { type: 'string' },
+          },
+        },
         animation_id: { type: 'string' },
         audio_id: { type: 'string' },
         reference_text: { type: 'string' },
@@ -1393,6 +1432,8 @@ export function attachMcpEndpoint(app, deps) {
             english_subtitle: e.englishSubtitle,
             sayadaw_name: e.sayadawName,
             approved: e.approved,
+            production_status: e.production_status || 'pending',
+            scene_spec: e.scene_spec || null,
             animation_status: e.animation?.status,
             animation_file: e.animation?.file,
             audio_status: e.audio?.status,
@@ -1413,8 +1454,10 @@ export function attachMcpEndpoint(app, deps) {
           referenceText: args.reference_text || '',
           animationFile: args.animation_id || '',
           audioFile: args.audio_id || '',
+          production_status: args.production_status,
+          scene_spec: args.scene_spec || null,
         });
-        return { episode_id: ep.id, episode: ep };
+        return { episode_id: ep.id, production_status: ep.production_status, scene_spec: ep.scene_spec, episode: ep };
       }
 
       case 'update_episode': {
@@ -1422,6 +1465,18 @@ export function attachMcpEndpoint(app, deps) {
         if (!cur) throw new Error(`Episode not found: ${args.episode_id}`);
         const patch = {};
         if (args.reference_text !== undefined) patch.referenceText = args.reference_text;
+        if (args.scene_spec && typeof args.scene_spec === 'object') {
+          patch.scene_spec = args.scene_spec;
+        }
+        if (args.production_status !== undefined) {
+          patch.production_status = args.production_status;
+          if (args.production_status === 'approved') {
+            patch.approved = true;
+            if (cur.animation?.file) {
+              patch.animation = { ...cur.animation, status: 'approved' };
+            }
+          }
+        }
         if (args.animation_id) {
           const versions = [...(cur.animation?.versions || [])];
           versions.push({
@@ -1432,11 +1487,14 @@ export function attachMcpEndpoint(app, deps) {
           });
           patch.animation = {
             ...cur.animation,
-            status: 'review',
+            status: args.production_status === 'approved' ? 'approved' : 'review',
             file: args.animation_id,
             url: `/uploads/${args.animation_id}`,
             versions,
           };
+          if (args.production_status === undefined) {
+            patch.production_status = 'uploaded';
+          }
         }
         if (args.audio_id) {
           const full = path.join(UPLOADS_DIR, path.basename(args.audio_id));
@@ -1492,6 +1550,8 @@ export function attachMcpEndpoint(app, deps) {
         return {
           ok: true,
           episode_id: updated.id,
+          production_status: updated.production_status,
+          scene_spec: updated.scene_spec || null,
           subtitles_count: updated.subtitles?.segments?.length || 0,
           episode: updated,
         };

@@ -1,6 +1,182 @@
 import path from 'path';
 import { createDiskStore } from './store.js';
 
+export const DEFAULT_SCENE_STANDARD =
+  '16:9, 10s loop, static camera, clouds drift independently, birds flap (night: fireflies/shooting star), golden Buddha right side, left side empty for text, no text/logo/watermark, no real sayadaw face, soft natural ambience only';
+
+export const VALID_PRODUCTION_STATUSES = ['pending', 'claimed', 'uploaded', 'approved', 'redo'];
+
+const PARITTA_SCENE_SPECS = [
+  {
+    id: 'ep-1797882412058-38q',
+    slotTime: '06:30',
+    burmeseTitle: 'မင်္ဂလသုတ်',
+    englishSubtitle: 'MANGALA SUTTA',
+    scene_spec: {
+      place: 'ကျေးရွာကျောင်းတိုက် ခြံဝန်း',
+      time_of_day: 'နံနက်ခင်း',
+      colour: 'ရွှေနေခြည်',
+      key_motion: 'တံခွန်လေတိုက်၊ တိမ်ရွေ့၊ ငှက်ပျံ',
+      thumbnail_text_mm: 'မင်္ဂလသုတ်',
+      thumbnail_text_en: 'MANGALA SUTTA',
+      standard: DEFAULT_SCENE_STANDARD,
+    },
+  },
+  {
+    id: 'ep-1797882413109-23x',
+    slotTime: '07:00',
+    burmeseTitle: 'ရတနသုတ်',
+    englishSubtitle: 'RATANA SUTTA',
+    scene_spec: {
+      place: 'ရှေးမြို့တံခါးနဲ့ စေတီ',
+      time_of_day: 'မနက်ကြည်လင်',
+      colour: 'ရတနာရောင်',
+      key_motion: 'အလင်းစက်ကြွေ၊ ကောင်းကင်ကြည်လာ',
+      thumbnail_text_mm: 'ရတနသုတ်',
+      thumbnail_text_en: 'RATANA SUTTA',
+      standard: DEFAULT_SCENE_STANDARD,
+    },
+  },
+  {
+    id: 'ep-1797882415354-seo',
+    slotTime: '07:30',
+    burmeseTitle: 'ခန္ဓပရိတ်',
+    englishSubtitle: 'KHANDHA PARITTA',
+    scene_spec: {
+      place: 'တောနက် ညောင်ပင်ကြီးအောက်',
+      time_of_day: 'နေ့လယ် အရိပ်',
+      colour: 'စိမ်းရောင်ငြိမ်းချမ်း',
+      key_motion: 'အရွက်လှုပ်၊ လိပ်ပြာနဲ့ ငှက်',
+      thumbnail_text_mm: 'ခန္ဓပရိတ်',
+      thumbnail_text_en: 'KHANDHA PARITTA',
+      standard: DEFAULT_SCENE_STANDARD,
+    },
+  },
+  {
+    id: 'ep-1797882417758-t6f',
+    slotTime: '08:30',
+    burmeseTitle: 'မောရပရိတ်',
+    englishSubtitle: 'MORA PARITTA',
+    scene_spec: {
+      place: 'တောင်ကုန်းပေါ်',
+      time_of_day: 'နေထွက်',
+      colour: 'ဥဒေါင်းမြီး အပြာ-စိမ်း',
+      key_motion: 'အလင်းဖြာ၊ တိမ်ရွေ့၊ ငှက်ပျံ',
+      thumbnail_text_mm: 'မောရပရိတ်',
+      thumbnail_text_en: 'MORA PARITTA',
+      standard: DEFAULT_SCENE_STANDARD,
+    },
+  },
+  {
+    id: 'ep-1797882419409-0b7',
+    slotTime: '09:00',
+    burmeseTitle: 'ဝဋ္ဋပရိတ်',
+    englishSubtitle: 'VATTA PARITTA',
+    scene_spec: {
+      place: 'ကျောင်းခြံ မိုးရာသီ',
+      time_of_day: 'မိုးတိမ်တက်လာ',
+      colour: 'အေးချမ်း စိမ်း-ပြာ',
+      key_motion: 'မိုးစက်ကျ၊ ရေကန်လှိုင်း',
+      thumbnail_text_mm: 'ဝဋ္ဋပရိတ်',
+      thumbnail_text_en: 'VATTA PARITTA',
+      standard: DEFAULT_SCENE_STANDARD,
+    },
+  },
+  {
+    id: 'ep-1797882421347-lmk',
+    slotTime: '09:30',
+    burmeseTitle: 'ဓဇဂ္ဂသုတ်',
+    englishSubtitle: 'DHAJAGGA SUTTA',
+    scene_spec: {
+      place: 'တောင်ထိပ် အလံတော်',
+      time_of_day: 'မနက်',
+      colour: 'ကောင်းကင်အလင်း ရွှေ-ပြာ',
+      key_motion: 'အလံလေတိုက်၊ တိမ်ရွေ့',
+      thumbnail_text_mm: 'ဓဇဂ္ဂသုတ်',
+      thumbnail_text_en: 'DHAJAGGA SUTTA',
+      standard: DEFAULT_SCENE_STANDARD,
+    },
+  },
+  {
+    id: 'ep-1797882422702-dpx',
+    slotTime: '19:00',
+    burmeseTitle: 'အာဋာနာဋိယသုတ်',
+    englishSubtitle: 'ATANATIYA SUTTA',
+    scene_spec: {
+      place: 'ညတောနက်',
+      time_of_day: 'ည',
+      colour: 'ဆီမီးရွှေ၊ နက်ပြာ',
+      key_motion: 'ဆီမီးတန်း၊ အကာအကွယ်အလင်းဝိုင်း၊ ပိုးစုန်းကြူး',
+      thumbnail_text_mm: 'အာဋာနာဋိယသုတ်',
+      thumbnail_text_en: 'ATANATIYA SUTTA',
+      standard: DEFAULT_SCENE_STANDARD,
+    },
+  },
+  {
+    id: 'ep-1797882423794-tsy',
+    slotTime: '19:30',
+    burmeseTitle: 'အင်္ဂုလိမာလပရိတ်',
+    englishSubtitle: 'ANGULIMALA PARITTA',
+    scene_spec: {
+      place: 'ကြာပန်းကန်',
+      time_of_day: 'နံနက်ခင်း',
+      colour: 'နူးညံ့ရွှေ၊ ပန်းရောင်',
+      key_motion: 'ကြာပွင့်လှုပ်၊ မြူရွေ့၊ ငှက်',
+      thumbnail_text_mm: 'အင်္ဂုလိမာလပရိတ်',
+      thumbnail_text_en: 'ANGULIMALA PARITTA',
+      standard: DEFAULT_SCENE_STANDARD,
+    },
+  },
+  {
+    id: 'ep-1797882425494-px8',
+    slotTime: '20:00',
+    burmeseTitle: 'ဗောဇ္ဈင်္ဂသုတ်',
+    englishSubtitle: 'BOJJHANGA SUTTA',
+    scene_spec: {
+      place: 'ဗောဓိပင်အောက်',
+      time_of_day: 'မနက်ခင်း',
+      colour: 'ကုသအလင်း ရွှေ-စိမ်း',
+      key_motion: 'ဗောဓိရွက်လှုပ်၊ အလင်းစက်',
+      thumbnail_text_mm: 'ဗောဇ္ဈင်္ဂသုတ်',
+      thumbnail_text_en: 'BOJJHANGA SUTTA',
+      standard: DEFAULT_SCENE_STANDARD,
+    },
+  },
+  {
+    id: 'ep-1797882427405-gqt',
+    slotTime: '20:30',
+    burmeseTitle: 'ပုဗ္ဗဏှသုတ်',
+    englishSubtitle: 'PUBBANHA SUTTA',
+    scene_spec: {
+      place: 'နံနက်အရုဏ် လယ်ကွင်း',
+      time_of_day: 'အရုဏ်တက်',
+      colour: 'ရွှေရောင်နေ့သစ်',
+      key_motion: 'ငှက်အုပ်ပျံ၊ တိမ်ရွေ့',
+      thumbnail_text_mm: 'ပုဗ္ဗဏှသုတ်',
+      thumbnail_text_en: 'PUBBANHA SUTTA',
+      standard: DEFAULT_SCENE_STANDARD,
+    },
+  },
+];
+
+function normalizeSceneSpec(spec = null, fallbackTitleMm = '', fallbackTitleEn = '') {
+  if (!spec || typeof spec !== 'object') return null;
+  return {
+    place: String(spec.place || '').trim(),
+    time_of_day: String(spec.time_of_day || '').trim(),
+    colour: String(spec.colour || '').trim(),
+    key_motion: String(spec.key_motion || '').trim(),
+    thumbnail_text_mm: String(spec.thumbnail_text_mm || fallbackTitleMm || '').trim(),
+    thumbnail_text_en: String(spec.thumbnail_text_en || fallbackTitleEn || '').trim(),
+    standard: String(spec.standard || DEFAULT_SCENE_STANDARD).trim(),
+  };
+}
+
+function normalizeProductionStatus(status, fallback = 'pending') {
+  const s = String(status || '').trim().toLowerCase();
+  return VALID_PRODUCTION_STATUSES.includes(s) ? s : fallback;
+}
+
 // Verified 46 lines chanted in Mingun Sayadaw Metta Sutta MP3 (2:10)
 // 8 nidan lines (1.64-20.10s) + 38 chanted Metta Sutta lines (21.68-121.76s)
 const DEFAULT_METTA_TEXT = `ယဿာနုဘာဝတော ယက္ခာ
@@ -205,6 +381,77 @@ export function createEpisodeManager(dataDir) {
     store.write(state);
   }
 
+  // Non-destructively ensure the 10 Paritta episodes have Master Brain's exact scene_spec + production_status
+  let migrated = false;
+  const now = Date.now();
+  const today = new Date().toISOString().slice(0, 10);
+
+  for (const ep of state.episodes) {
+    if (!ep.production_status) {
+      ep.production_status =
+        ep.animation?.status === 'approved' || ep.approved
+          ? 'approved'
+          : ep.animation?.file
+            ? 'uploaded'
+            : 'pending';
+      migrated = true;
+    }
+  }
+
+  for (let i = 0; i < PARITTA_SCENE_SPECS.length; i++) {
+    const seed = PARITTA_SCENE_SPECS[i];
+    const existing = state.episodes.find((e) => e.id === seed.id);
+    if (existing) {
+      if (!existing.scene_spec || !existing.scene_spec.place) {
+        existing.scene_spec = { ...seed.scene_spec };
+        migrated = true;
+      }
+      if (!existing.production_status) {
+        existing.production_status = existing.animation?.file ? 'uploaded' : 'pending';
+        migrated = true;
+      }
+    } else {
+      state.episodes.push({
+        id: seed.id,
+        slotTime: seed.slotTime,
+        scheduleDate: today,
+        burmeseTitle: seed.burmeseTitle,
+        englishSubtitle: seed.englishSubtitle,
+        sayadawName: 'မင်းကွန်းတိပိဋကဓရ ဆရာတော်ဘုရားကြီး',
+        referenceText: '',
+        templateId: 'tpl-kyar-yeik-default',
+        rounds: 1,
+        approved: false,
+        skipped: false,
+        production_status: 'pending',
+        scene_spec: { ...seed.scene_spec },
+        animation: {
+          status: 'pending',
+          file: '',
+          url: '',
+          mediaType: 'video',
+          speed: 1.0,
+          crossfadeSec: 0.5,
+          revisionNotes: [],
+          versions: [],
+        },
+        audio: { status: 'pending', file: '', url: '', duration: 0, trimStart: 0, volume: 1.0 },
+        subtitles: {
+          status: 'pending',
+          segments: [],
+          style: { fontSize: 58, marginV: 74, textColor: '#ffffff', boxEnabled: true, boxOpacity: 0.68 },
+        },
+        thumbnail: { status: 'pending', url: '' },
+        export: { status: 'pending', jobId: '', videoUrl: '', downloadVideoUrl: '', mySrtUrl: '', enSrtUrl: '' },
+        youtube: { status: 'pending', title: '', description: '', tags: '', visibility: 'unlisted', videoId: '', videoUrl: '', studioUrl: '', uploadedAt: null },
+        createdAt: now + 10 + i,
+        updatedAt: now + 10 + i,
+      });
+      migrated = true;
+    }
+  }
+  if (migrated) store.write(state);
+
   function save() {
     store.write(state);
   }
@@ -218,20 +465,27 @@ export function createEpisodeManager(dataDir) {
   }
 
   function create(payload = {}) {
-    const now = Date.now();
-    const today = new Date().toISOString().slice(0, 10);
+    const nowTs = Date.now();
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const titleMm = String(payload.burmeseTitle || 'တရားတော်အသစ်').trim();
+    const titleEn = String(payload.englishSubtitle || 'DHAMMA CHANTING').trim();
     const ep = {
-      id: `ep-${now}-${Math.random().toString(36).slice(2, 5)}`,
+      id: `ep-${nowTs}-${Math.random().toString(36).slice(2, 5)}`,
       slotTime: payload.slotTime || '06:00',
-      scheduleDate: payload.scheduleDate || today,
-      burmeseTitle: String(payload.burmeseTitle || 'တရားတော်အသစ်').trim(),
-      englishSubtitle: String(payload.englishSubtitle || 'DHAMMA CHANTING').trim(),
+      scheduleDate: payload.scheduleDate || todayStr,
+      burmeseTitle: titleMm,
+      englishSubtitle: titleEn,
       sayadawName: String(payload.sayadawName || '').trim(),
       referenceText: String(payload.referenceText || ''),
       templateId: payload.templateId || 'tpl-kyar-yeik-default',
       rounds: Number(payload.rounds) || 1,
       approved: Boolean(payload.approved),
       skipped: false,
+      production_status: normalizeProductionStatus(
+        payload.production_status,
+        payload.animationFile ? 'uploaded' : 'pending'
+      ),
+      scene_spec: normalizeSceneSpec(payload.scene_spec, titleMm, titleEn),
       animation: {
         status: payload.animationFile ? 'review' : 'pending',
         file: payload.animationFile || '',
@@ -241,7 +495,7 @@ export function createEpisodeManager(dataDir) {
         crossfadeSec: 0.5,
         revisionNotes: [],
         versions: payload.animationFile
-          ? [{ file: payload.animationFile, url: `/uploads/${payload.animationFile}`, label: 'v1', createdAt: now }]
+          ? [{ file: payload.animationFile, url: `/uploads/${payload.animationFile}`, label: 'v1', createdAt: nowTs }]
           : [],
       },
       audio: {
@@ -260,8 +514,8 @@ export function createEpisodeManager(dataDir) {
       thumbnail: { status: 'pending', url: '' },
       export: { status: 'pending', jobId: '', videoUrl: '', downloadVideoUrl: '', mySrtUrl: '', enSrtUrl: '' },
       youtube: { status: 'pending', title: '', description: '', tags: '', visibility: 'unlisted', videoId: '', videoUrl: '', studioUrl: '', uploadedAt: null },
-      createdAt: now,
-      updatedAt: now,
+      createdAt: nowTs,
+      updatedAt: nowTs,
     };
     state.episodes.push(ep);
     save();
@@ -272,11 +526,31 @@ export function createEpisodeManager(dataDir) {
     const idx = state.episodes.findIndex((e) => e.id === id);
     if (idx === -1) return null;
     const cur = state.episodes[idx];
+    const nextSceneSpec = patch.scene_spec
+      ? normalizeSceneSpec(
+          { ...(cur.scene_spec || {}), ...patch.scene_spec },
+          patch.burmeseTitle || cur.burmeseTitle,
+          patch.englishSubtitle || cur.englishSubtitle
+        )
+      : cur.scene_spec || null;
+
+    let nextProdStatus = cur.production_status || 'pending';
+    if (patch.production_status !== undefined) {
+      nextProdStatus = normalizeProductionStatus(patch.production_status, nextProdStatus);
+    } else if (patch.animation?.file && patch.animation.file !== cur.animation?.file) {
+      // Auto-mark uploaded when an animation is newly attached (unless explicitly approved)
+      nextProdStatus = patch.animation?.status === 'approved' ? 'approved' : 'uploaded';
+    } else if (patch.animation?.status === 'approved') {
+      nextProdStatus = 'approved';
+    }
+
     const next = {
       ...cur,
       ...patch,
       id: cur.id,
       updatedAt: Date.now(),
+      production_status: nextProdStatus,
+      scene_spec: nextSceneSpec,
       animation: patch.animation ? { ...cur.animation, ...patch.animation } : cur.animation,
       audio: patch.audio ? { ...cur.audio, ...patch.audio } : cur.audio,
       subtitles: patch.subtitles ? { ...cur.subtitles, ...patch.subtitles } : cur.subtitles,
