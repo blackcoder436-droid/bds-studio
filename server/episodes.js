@@ -461,6 +461,37 @@ export function createEpisodeManager(dataDir) {
       migrated = true;
     }
   }
+  // One-time safe restore for ep-metta-01 (already public on YouTube; accidental revision at 06:55 UTC knocked status)
+  const mettaEp = state.episodes.find((e) => e.id === 'ep-metta-01');
+  if (mettaEp) {
+    const alreadyRestored = (mettaEp.production_logs || []).some((l) => l.action === 'status_restored');
+    if (!alreadyRestored && (mettaEp.production_status !== 'approved' || mettaEp.redo_reason || mettaEp.assigned_to)) {
+      const prevStatus = mettaEp.production_status || 'pending';
+      const nowIso = new Date().toISOString();
+      mettaEp.production_status = 'approved';
+      mettaEp.approved = true;
+      mettaEp.redo_reason = null;
+      mettaEp.assigned_to = null;
+      mettaEp.claimed_by = null;
+      mettaEp.claimed_at = null;
+      mettaEp.heartbeat_at = null;
+      mettaEp.needs_attention = false;
+      mettaEp.updatedAt = Date.now();
+      if (!Array.isArray(mettaEp.production_logs)) mettaEp.production_logs = [];
+      mettaEp.production_logs.push({
+        ts: nowIso,
+        at: nowIso,
+        from: prevStatus,
+        to: 'approved',
+        actor: 'system',
+        action: 'status_restored',
+        reason: 'already public on YouTube',
+        note: 'already public on YouTube',
+      });
+      migrated = true;
+    }
+  }
+
   if (migrated) store.write(state);
 
   const STALE_MS = 30 * 60 * 1000;
@@ -518,6 +549,11 @@ export function createEpisodeManager(dataDir) {
 
   function list() {
     reclaimStaleClaims();
+    return [...state.episodes].sort((a, b) => (a.slotTime || '').localeCompare(b.slotTime || ''));
+  }
+
+  // Strictly read-only snapshot (zero side effects, zero disk writes) for public hook status endpoint
+  function listReadOnly() {
     return [...state.episodes].sort((a, b) => (a.slotTime || '').localeCompare(b.slotTime || ''));
   }
 
@@ -1013,6 +1049,7 @@ export function createEpisodeManager(dataDir) {
 
   return {
     list,
+    listReadOnly,
     get,
     create,
     update,

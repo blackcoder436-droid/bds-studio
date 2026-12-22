@@ -90,6 +90,12 @@ export default function V3AnimationReview({
   const handleSubmitRevision = async () => {
     const text = revisionNote.trim();
     if (!text) return;
+    if (prodStatus === 'approved' || episode.approved || episode.youtube?.status === 'uploaded') {
+      const ok = window.confirm(
+        `ဒီ episode ("${episode.burmeseTitle}") က approve / publish ပြီးသား ဖြစ်ပါတယ်။ တကယ် revision ပြန်လုပ်မှာလား?`
+      );
+      if (!ok) return;
+    }
     setSubmittingRev(true);
     setRevFeedback('');
     try {

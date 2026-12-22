@@ -234,6 +234,49 @@ app.delete('/api/templates/:id', (req, res) => {
 });
 
 // ===== V3 EPISODE PRODUCTION QUEUE ENDPOINTS =====
+// Public read-only status endpoint for 60s lightweight Hooks (no auth, no cache, strict 6 fields, 60 req/min/IP)
+const hookRateBuckets = new Map();
+app.get('/api/production-queue/status', (req, res) => {
+  const ip = String(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.ip || 'unknown')
+    .split(',')[0]
+    .trim();
+  const now = Date.now();
+  const bucket = hookRateBuckets.get(ip);
+  if (!bucket || now - bucket.winStart > 60_000) {
+    hookRateBuckets.set(ip, { winStart: now, count: 1 });
+  } else {
+    bucket.count += 1;
+    if (bucket.count > 60) {
+      return res.status(429).json({ error: 'Rate limit exceeded (max 60 req/min)' });
+    }
+  }
+
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+
+  const episodes = episodeManager
+    .listReadOnly()
+    .filter(
+      (e) =>
+        !e.skipped &&
+        !e.needs_attention &&
+        (e.production_status === 'pending' || e.production_status === 'uploaded')
+    )
+    .map((e) => ({
+      episode_id: e.id,
+      production_status: e.production_status,
+      assigned_to: e.assigned_to || null,
+      produced_by: e.produced_by || null,
+      queued_at: e.queued_at || null,
+      attempt_count: Number(e.attempt_count) || 0,
+    }));
+
+  res.json({
+    generated_at: new Date().toISOString(),
+    episodes,
+  });
+});
+
 app.get('/api/episodes', (_, res) => {
   res.json({ episodes: episodeManager.list() });
 });
