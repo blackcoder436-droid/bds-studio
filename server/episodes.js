@@ -465,13 +465,17 @@ export function createEpisodeManager(dataDir) {
   const STALE_MS = 30 * 60 * 1000;
   const MAX_ATTEMPTS = 3;
 
-  function appendLog(ep, fromStatus, toStatus, actor = 'system', note = '') {
+  function appendLog(ep, fromStatus, toStatus, actor = 'system', note = '', extra = {}) {
     if (!Array.isArray(ep.production_logs)) ep.production_logs = [];
+    const nowIso = new Date().toISOString();
     ep.production_logs.push({
-      ts: new Date().toISOString(),
+      ts: nowIso,
+      at: nowIso,
       from: fromStatus,
       to: toStatus,
       actor: String(actor || 'system'),
+      ...(extra.action ? { action: extra.action } : {}),
+      ...(extra.reason ? { reason: extra.reason } : {}),
       note: String(note || ''),
     });
     if (ep.production_logs.length > 30) {
@@ -643,9 +647,97 @@ export function createEpisodeManager(dataDir) {
     ep.heartbeat_at = null;
     ep.needs_attention = false;
     ep.updatedAt = Date.now();
-    appendLog(ep, prev, 'pending', actor, `manual claim release (was ${prevAcc})`);
+    appendLog(ep, prev, 'pending', actor, `manual claim release (was ${prevAcc})`, { action: 'claim_released' });
     save();
     return { ok: true, episode: ep };
+  }
+
+  // Atomic UI Revision Submit: writes Revision History + MCP production fields in ONE single save
+  function submitRevision(id, reason = '', actor = 'user') {
+    const cleanReason = String(reason || '').trim();
+    if (!cleanReason) return { ok: false, reason: 'empty_revision_reason' };
+    const idx = state.episodes.findIndex((e) => e.id === id);
+    if (idx === -1) return { ok: false, reason: 'not_found' };
+
+    const cur = state.episodes[idx];
+    const prev = cur.production_status || (cur.approved ? 'approved' : 'pending');
+    const nowIso = new Date().toISOString();
+    const curAnim = cur.animation || {};
+    const nextNotes = [
+      ...(curAnim.revisionNotes || []),
+      { text: cleanReason, at: new Date().toLocaleTimeString(), ts: nowIso },
+    ];
+
+    const next = {
+      ...cur,
+      approved: false,
+      production_status: 'pending',
+      redo_reason: cleanReason,
+      claimed_by: null,
+      claimed_at: null,
+      heartbeat_at: null,
+      queued_at: nowIso,
+      // Keep attempt_count & existing animation_id/versions intact!
+      animation: {
+        ...curAnim,
+        status: 'review',
+        revisionNotes: nextNotes,
+      },
+      updatedAt: Date.now(),
+    };
+    appendLog(next, prev, 'pending', actor, cleanReason, {
+      action: 'revision_requested',
+      reason: cleanReason,
+    });
+
+    // Single atomic write: stage into state only after object is complete, rollback if save throws
+    const prevSnapshot = state.episodes[idx];
+    state.episodes[idx] = next;
+    try {
+      save();
+    } catch (err) {
+      state.episodes[idx] = prevSnapshot;
+      throw err;
+    }
+    return { ok: true, episode: next };
+  }
+
+  // Atomic UI Approve: syncs approved + animation.status + production_status="approved" + redo_reason=null in ONE save
+  function approveEpisode(id, { speed } = {}, actor = 'user') {
+    const idx = state.episodes.findIndex((e) => e.id === id);
+    if (idx === -1) return { ok: false, reason: 'not_found' };
+
+    const cur = state.episodes[idx];
+    const prev = cur.production_status || 'pending';
+    const curAnim = cur.animation || {};
+    const next = {
+      ...cur,
+      approved: true,
+      skipped: false,
+      production_status: 'approved',
+      redo_reason: null,
+      claimed_by: null,
+      claimed_at: null,
+      heartbeat_at: null,
+      needs_attention: false,
+      animation: {
+        ...curAnim,
+        status: 'approved',
+        ...(speed !== undefined ? { speed: Number(speed) || 1.0 } : {}),
+      },
+      updatedAt: Date.now(),
+    };
+    appendLog(next, prev, 'approved', actor, 'approved', { action: 'approved' });
+
+    const prevSnapshot = state.episodes[idx];
+    state.episodes[idx] = next;
+    try {
+      save();
+    } catch (err) {
+      state.episodes[idx] = prevSnapshot;
+      throw err;
+    }
+    return { ok: true, episode: next };
   }
 
   function create(payload = {}) {
@@ -739,6 +831,21 @@ export function createEpisodeManager(dataDir) {
     if (patch.production_status === 'redo') {
       const res = markRedo(id, patch.redo_reason || opts.redoReason || '', opts.accountLabel || 'master-brain');
       return res.episode;
+    }
+
+    const prevNotesLen = (cur.animation?.revisionNotes || []).length;
+    const nextNotesArr = patch.animation?.revisionNotes;
+    const hasNewRevisionNote = Array.isArray(nextNotesArr) && nextNotesArr.length > prevNotesLen;
+    if (!opts.fromMcp && hasNewRevisionNote) {
+      const latestNote = nextNotesArr[nextNotesArr.length - 1];
+      const reasonText = String(latestNote?.text || '').trim();
+      if (reasonText) {
+        return submitRevision(id, reasonText, 'user').episode;
+      }
+    }
+
+    if (!opts.fromMcp && patch.approved === true && !cur.approved) {
+      return approveEpisode(id, { speed: patch.animation?.speed }, 'user').episode;
     }
 
     const nextSceneSpec = patch.scene_spec
@@ -852,5 +959,7 @@ export function createEpisodeManager(dataDir) {
     bulkQueue,
     markRedo,
     releaseClaim,
+    submitRevision,
+    approveEpisode,
   };
 }

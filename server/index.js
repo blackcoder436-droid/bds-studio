@@ -288,6 +288,27 @@ app.post('/api/episodes/:id/release-claim', (req, res) => {
   res.json(result);
 });
 
+app.post('/api/episodes/:id/revision', (req, res) => {
+  try {
+    const reason = String(req.body?.reason || '').trim();
+    const result = episodeManager.submitRevision(req.params.id, reason, 'user');
+    if (!result.ok) return res.status(400).json(result);
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message || String(err) });
+  }
+});
+
+app.post('/api/episodes/:id/approve', (req, res) => {
+  try {
+    const result = episodeManager.approveEpisode(req.params.id, { speed: req.body?.speed }, 'user');
+    if (!result.ok) return res.status(400).json(result);
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message || String(err) });
+  }
+});
+
 // Save WYSIWYG 1280x720 Canvas Thumbnail PNG directly to Episode
 app.post('/api/episodes/:id/thumbnail', (req, res) => {
   try {
