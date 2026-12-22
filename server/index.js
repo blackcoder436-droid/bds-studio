@@ -255,6 +255,39 @@ app.delete('/api/episodes/:id', (req, res) => {
   res.json({ ok: true });
 });
 
+// Background stale-claim sweep every 5 minutes (heartbeat > 30 min -> reset to pending)
+setInterval(() => {
+  try {
+    episodeManager.reclaimStaleClaims(30 * 60 * 1000);
+  } catch {}
+}, 5 * 60 * 1000);
+
+// AI Auto-Produce UI Endpoints (single queue, bulk queue, redo, release claim)
+app.post('/api/episodes/bulk-auto-produce', (req, res) => {
+  const dailyCap = Number(req.body?.dailyCap) || 6;
+  const result = episodeManager.bulkQueue(dailyCap, 'user');
+  res.json(result);
+});
+
+app.post('/api/episodes/:id/auto-produce', (req, res) => {
+  const result = episodeManager.queueEpisode(req.params.id, 'user');
+  if (!result.ok) return res.status(400).json(result);
+  res.json(result);
+});
+
+app.post('/api/episodes/:id/redo', (req, res) => {
+  const reason = String(req.body?.reason || '').trim();
+  const result = episodeManager.markRedo(req.params.id, reason, 'user');
+  if (!result.ok) return res.status(400).json(result);
+  res.json(result);
+});
+
+app.post('/api/episodes/:id/release-claim', (req, res) => {
+  const result = episodeManager.releaseClaim(req.params.id, 'admin');
+  if (!result.ok) return res.status(400).json(result);
+  res.json(result);
+});
+
 // Save WYSIWYG 1280x720 Canvas Thumbnail PNG directly to Episode
 app.post('/api/episodes/:id/thumbnail', (req, res) => {
   try {

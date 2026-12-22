@@ -341,17 +341,55 @@ const MCP_TOOLS = [
     },
   },
   {
-    name: 'update_episode',
+    name: 'claim_episode',
     description:
-      'Update an existing episode: claim/change production_status (pending | claimed | uploaded | approved | redo), set/update scene_spec, attach animation_id (auto-sets production_status=uploaded), attach audio_id, reference_text, or replace subtitle_segments / subtitle_srt.',
+      'Atomically claim a pending episode for animation production (compare-and-swap lock). Succeeds ONLY if production_status=="pending" and needs_attention==false. Sets production_status="claimed", claimed_by, claimed_at, heartbeat_at, and increments attempt_count. If ok:false, move to the next pending episode silently.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        episode_id: { type: 'string', description: 'Episode ID to claim (must be pending).' },
+        account_label: { type: 'string', description: 'Unique production account label, e.g. prod-acc-01.' },
+      },
+      required: ['episode_id', 'account_label'],
+    },
+  },
+  {
+    name: 'heartbeat_episode',
+    description:
+      'Keep an active episode claim alive while generating animation (claims expire after 30 min without heartbeat). Only the claiming account_label may call this.',
     inputSchema: {
       type: 'object',
       properties: {
         episode_id: { type: 'string' },
+        account_label: { type: 'string', description: 'Must match claimed_by on the episode.' },
+      },
+      required: ['episode_id', 'account_label'],
+    },
+  },
+  {
+    name: 'update_episode',
+    description:
+      'Update an existing episode: link animation_id (requires matching account_label if claimed, auto-sets production_status=uploaded), attach audio_id, set/merge scene_spec, Master Brain QA approve (production_status=approved) or reject (production_status=redo + redo_reason -> returns to pending), or replace subtitle_segments / subtitle_srt. Rejects direct production_status="claimed" (use claim_episode instead).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        episode_id: { type: 'string' },
+        account_label: {
+          type: 'string',
+          description: 'Caller label (required when linking animation_id to a claimed episode so only claimed_by can link it).',
+        },
+        master_override: {
+          type: 'boolean',
+          description: 'Optional Master Brain override flag when linking animation_id outside a claim.',
+        },
         production_status: {
           type: 'string',
-          enum: ['pending', 'claimed', 'uploaded', 'approved', 'redo'],
-          description: 'Set to "claimed" before generating animation to prevent duplicate work across accounts; attaching animation_id auto-sets "uploaded"; Master Brain sets "approved" or "redo".',
+          enum: ['pending', 'uploaded', 'approved', 'redo'],
+          description: 'Use claim_episode for "claimed". Master Brain sets "approved" or "redo" (with redo_reason).',
+        },
+        redo_reason: {
+          type: 'string',
+          description: 'Specific QA failure reason when setting production_status="redo" (shown to the next production account).',
         },
         scene_spec: {
           type: 'object',
@@ -1433,6 +1471,15 @@ export function attachMcpEndpoint(app, deps) {
             sayadaw_name: e.sayadawName,
             approved: e.approved,
             production_status: e.production_status || 'pending',
+            claimed_by: e.claimed_by || null,
+            claimed_at: e.claimed_at || null,
+            heartbeat_at: e.heartbeat_at || null,
+            queued_at: e.queued_at || null,
+            attempt_count: e.attempt_count || 0,
+            needs_attention: Boolean(e.needs_attention),
+            redo_reason: e.redo_reason || null,
+            animation_id: e.animation_id || e.animation?.file || null,
+            produced_by: e.produced_by || null,
             scene_spec: e.scene_spec || null,
             animation_status: e.animation?.status,
             animation_file: e.animation?.file,
@@ -1440,8 +1487,17 @@ export function attachMcpEndpoint(app, deps) {
             audio_file: e.audio?.file,
             subtitles_count: e.subtitles?.segments?.length || 0,
             export_status: e.export?.status,
+            production_logs: (e.production_logs || []).slice(-5),
           })),
         };
+      }
+
+      case 'claim_episode': {
+        return episodeManager.claim(args.episode_id, args.account_label);
+      }
+
+      case 'heartbeat_episode': {
+        return episodeManager.heartbeat(args.episode_id, args.account_label);
       }
 
       case 'create_episode': {
@@ -1468,6 +1524,7 @@ export function attachMcpEndpoint(app, deps) {
         if (args.scene_spec && typeof args.scene_spec === 'object') {
           patch.scene_spec = args.scene_spec;
         }
+        if (args.redo_reason !== undefined) patch.redo_reason = args.redo_reason;
         if (args.production_status !== undefined) {
           patch.production_status = args.production_status;
           if (args.production_status === 'approved') {
@@ -1546,11 +1603,22 @@ export function attachMcpEndpoint(app, deps) {
             segments: parsed,
           };
         }
-        const updated = episodeManager.update(args.episode_id, patch);
+        const updated = episodeManager.update(args.episode_id, patch, {
+          fromMcp: true,
+          accountLabel: args.account_label || '',
+          masterOverride: Boolean(args.master_override),
+          redoReason: args.redo_reason || '',
+        });
         return {
           ok: true,
           episode_id: updated.id,
           production_status: updated.production_status,
+          claimed_by: updated.claimed_by || null,
+          attempt_count: updated.attempt_count || 0,
+          needs_attention: Boolean(updated.needs_attention),
+          redo_reason: updated.redo_reason || null,
+          animation_id: updated.animation_id || updated.animation?.file || null,
+          produced_by: updated.produced_by || null,
           scene_spec: updated.scene_spec || null,
           subtitles_count: updated.subtitles?.segments?.length || 0,
           episode: updated,

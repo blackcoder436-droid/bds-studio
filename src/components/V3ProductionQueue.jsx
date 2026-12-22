@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   XCircle,
@@ -12,7 +12,17 @@ import {
   Clock,
   Sparkles,
   Download,
+  Bot,
+  RotateCcw,
+  Unlock,
+  AlertTriangle,
 } from 'lucide-react';
+
+function minsAgo(iso) {
+  if (!iso) return '';
+  const diff = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 60000));
+  return diff === 0 ? 'just now' : `${diff}m ago`;
+}
 
 export default function V3ProductionQueue({
   episodes,
@@ -24,19 +34,104 @@ export default function V3ProductionQueue({
   onOpenUnifiedEditor,
   onOpenThumbnail,
 }) {
-  const [filter, setFilter] = useState('all'); // all | approved | pending
+  const [filter, setFilter] = useState('all'); // all | pending | claimed | uploaded | approved | attention
   const [addOpen, setAddOpen] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newEn, setNewEn] = useState('');
   const [newSayadaw, setNewSayadaw] = useState('မင်းကွန်းတိပိဋကဓရ ဆရာတော်ဘုရားကြီး');
   const [newSlot, setNewSlot] = useState('06:00');
+  const [dailyCap, setDailyCap] = useState(6);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [notice, setNotice] = useState('');
 
-  const approvedCount = episodes.filter((e) => e.approved && !e.skipped).length;
+  // Auto-refresh queue every 30s so user sees production progress without reloading
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (onRefresh) onRefresh();
+    }, 30000);
+    return () => clearInterval(timer);
+  }, [onRefresh]);
+
+  const counts = {
+    pending: episodes.filter((e) => !e.skipped && (e.production_status || 'pending') === 'pending').length,
+    claimed: episodes.filter((e) => !e.skipped && e.production_status === 'claimed').length,
+    uploaded: episodes.filter((e) => !e.skipped && e.production_status === 'uploaded').length,
+    approved: episodes.filter((e) => !e.skipped && (e.production_status === 'approved' || e.approved)).length,
+    attention: episodes.filter((e) => !e.skipped && e.needs_attention).length,
+  };
+
   const visible = episodes.filter((e) => {
-    if (filter === 'approved') return e.approved && !e.skipped;
-    if (filter === 'pending') return !e.approved && !e.skipped;
+    const st = e.production_status || (e.approved ? 'approved' : 'pending');
+    if (filter === 'pending') return !e.skipped && st === 'pending';
+    if (filter === 'claimed') return !e.skipped && st === 'claimed';
+    if (filter === 'uploaded') return !e.skipped && st === 'uploaded';
+    if (filter === 'approved') return !e.skipped && (st === 'approved' || e.approved);
+    if (filter === 'attention') return !e.skipped && Boolean(e.needs_attention);
     return true;
   });
+
+  const showNotice = (msg) => {
+    setNotice(msg);
+    setTimeout(() => setNotice(''), 5000);
+  };
+
+  const handleBulkAutoProduce = async () => {
+    setBulkBusy(true);
+    try {
+      const r = await fetch('/api/episodes/bulk-auto-produce', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dailyCap }),
+      });
+      const d = await r.json();
+      if (r.ok) {
+        showNotice(`AI Auto-Produce queued ${d.queued_count} episode(s) (cap: ${dailyCap}). Production accounts will pick up on next poll.`);
+        if (onRefresh) onRefresh();
+      }
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleAutoProduceSingle = async (ep) => {
+    const st = ep.production_status || 'pending';
+    if (st === 'claimed' || st === 'uploaded') {
+      const ok = window.confirm(
+        `Episode "${ep.burmeseTitle}" သည် လက်ရှိ ${st} ဖြစ်နေပါသည်။ Queue (pending) ထဲ ပြန်ထည့်ပြီး အသစ်ထုတ်ခိုင်းမလား?`
+      );
+      if (!ok) return;
+    }
+    const r = await fetch(`/api/episodes/${ep.id}/auto-produce`, { method: 'POST' });
+    if (r.ok) {
+      showNotice(`Queued "${ep.burmeseTitle}" for AI Auto-Produce.`);
+      if (onRefresh) onRefresh();
+    }
+  };
+
+  const handleRedo = async (ep) => {
+    const reason = window.prompt(
+      `Redo reason for "${ep.burmeseTitle}" (ဥပမာ - camera push-in ပါနေတယ်၊ static camera ပြန်ထုတ်):`,
+      ep.redo_reason || ''
+    );
+    if (reason === null) return;
+    const r = await fetch(`/api/episodes/${ep.id}/redo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: reason.trim() || 'QA failed — regenerate per scene_spec' }),
+    });
+    if (r.ok) {
+      showNotice(`Marked "${ep.burmeseTitle}" for Redo -> returned to pending queue.`);
+      if (onRefresh) onRefresh();
+    }
+  };
+
+  const handleReleaseClaim = async (ep) => {
+    const r = await fetch(`/api/episodes/${ep.id}/release-claim`, { method: 'POST' });
+    if (r.ok) {
+      showNotice(`Released claim on "${ep.burmeseTitle}" -> back to pending.`);
+      if (onRefresh) onRefresh();
+    }
+  };
 
   const handleAdd = async (e) => {
     e.preventDefault();
@@ -54,11 +149,11 @@ export default function V3ProductionQueue({
 
   return (
     <div className="hub-page" style={{ padding: '14px 18px' }}>
-      {/* Top Broadcast-Style Control Bar */}
+      {/* Queue Summary Header (Section 1.5) */}
       <div
         className="card"
         style={{
-          marginBottom: 14,
+          marginBottom: 12,
           padding: '10px 14px',
           display: 'flex',
           flexWrap: 'wrap',
@@ -67,36 +162,85 @@ export default function V3ProductionQueue({
           gap: 10,
         }}
       >
-        <div className="row" style={{ gap: 8 }}>
+        <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
           <button className={`btn btn-xs ${filter === 'all' ? 'btn-primary' : ''}`} onClick={() => setFilter('all')}>
             All ({episodes.length})
           </button>
-          <button
-            className={`btn btn-xs ${filter === 'approved' ? 'btn-primary' : ''}`}
-            onClick={() => setFilter('approved')}
-          >
-            Approved ({approvedCount})
+          <button className={`btn btn-xs ${filter === 'pending' ? 'btn-primary' : ''}`} onClick={() => setFilter('pending')}>
+            Pending: {counts.pending}
           </button>
-          <button
-            className={`btn btn-xs ${filter === 'pending' ? 'btn-primary' : ''}`}
-            onClick={() => setFilter('pending')}
-          >
-            Pending ({episodes.length - approvedCount})
+          <button className={`btn btn-xs ${filter === 'claimed' ? 'btn-primary' : ''}`} onClick={() => setFilter('claimed')}>
+            Claimed: {counts.claimed}
           </button>
-          <span className="pill ok">
-            <CheckCircle2 size={11} /> {approvedCount}/{episodes.length} Approved
-          </span>
+          <button className={`btn btn-xs ${filter === 'uploaded' ? 'btn-primary' : ''}`} onClick={() => setFilter('uploaded')}>
+            Uploaded (QA): {counts.uploaded}
+          </button>
+          <button className={`btn btn-xs ${filter === 'approved' ? 'btn-primary' : ''}`} onClick={() => setFilter('approved')}>
+            Approved: {counts.approved}
+          </button>
+          {counts.attention > 0 && (
+            <button
+              className={`btn btn-xs ${filter === 'attention' ? 'btn-danger' : ''}`}
+              style={{ borderColor: '#ef4444', color: '#fca5a5' }}
+              onClick={() => setFilter('attention')}
+            >
+              <AlertTriangle size={11} /> Needs attention: {counts.attention}
+            </button>
+          )}
         </div>
 
-        <div className="row" style={{ gap: 8 }}>
-          <button className="btn btn-primary btn-xs" onClick={() => setAddOpen((v) => !v)}>
-            <Plus size={13} /> Add Episode Slot
+        {/* BDS-Style AI Auto-Produce Bulk Control */}
+        <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+          <div className="row" style={{ gap: 4, fontSize: 11.5, color: 'var(--muted)' }}>
+            <span>Daily Cap:</span>
+            <input
+              type="number"
+              min={1}
+              max={30}
+              className="input"
+              value={dailyCap}
+              onChange={(e) => setDailyCap(Math.max(1, Number(e.target.value) || 6))}
+              style={{ width: 52, padding: '3px 6px', fontSize: 12, textAlign: 'center' }}
+            />
+          </div>
+          <button
+            className="btn btn-xs"
+            disabled={bulkBusy}
+            onClick={handleBulkAutoProduce}
+            style={{
+              background: 'linear-gradient(135deg, #06b6d4, #8b5cf6)',
+              color: '#ffffff',
+              borderColor: 'rgba(139, 92, 246, 0.7)',
+              fontWeight: 700,
+              padding: '6px 12px',
+            }}
+          >
+            <Bot size={13} /> {bulkBusy ? 'Queueing...' : `AI Auto-Produce All Pending (Max ${dailyCap})`}
           </button>
-          <button className="btn btn-xs" onClick={onRefresh}>
-            <RefreshCw size={12} /> Sync Muse MCP
+          <button className="btn btn-primary btn-xs" onClick={() => setAddOpen((v) => !v)}>
+            <Plus size={13} /> Add Slot
+          </button>
+          <button className="btn btn-xs" onClick={onRefresh} title="Auto-refreshes every 30s">
+            <RefreshCw size={12} /> Sync
           </button>
         </div>
       </div>
+
+      {notice && (
+        <div
+          className="card"
+          style={{
+            marginBottom: 12,
+            padding: '8px 14px',
+            borderColor: 'rgba(6, 182, 212, 0.5)',
+            background: 'rgba(6, 182, 212, 0.1)',
+            fontSize: 12.5,
+            color: '#67e8f9',
+          }}
+        >
+          🤖 {notice}
+        </div>
+      )}
 
       {/* Inline Add Episode Form */}
       {addOpen && (
@@ -142,11 +286,31 @@ export default function V3ProductionQueue({
       {/* 2-Column BDS Broadcast-Style Episode Cards */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(520px, 1fr))', gap: 14 }}>
         {visible.map((ep) => {
+          const prodStatus = ep.production_status || (ep.approved ? 'approved' : 'pending');
           const animStatus = ep.animation?.status || 'pending';
           const audioStatus = ep.audio?.status || 'pending';
           const subsCount = ep.subtitles?.segments?.length || 0;
-          const subsStatus = subsCount > 0 ? `${subsCount} cues` : 'pending';
           const exportStatus = ep.export?.status || 'pending';
+          const lastLog = (ep.production_logs || []).slice(-1)[0];
+
+          const statusBadgeStyle =
+            prodStatus === 'approved'
+              ? { bg: 'rgba(34,197,94,0.16)', border: 'rgba(34,197,94,0.5)', color: '#4ade80', label: 'APPROVED ✓' }
+              : prodStatus === 'uploaded'
+                ? { bg: 'rgba(168,85,247,0.18)', border: 'rgba(168,85,247,0.5)', color: '#d8b4fe', label: `Waiting Master Brain QA${ep.produced_by ? ` (${ep.produced_by})` : ''}` }
+                : prodStatus === 'claimed'
+                  ? {
+                      bg: 'rgba(59,130,246,0.18)',
+                      border: 'rgba(59,130,246,0.5)',
+                      color: '#93c5fd',
+                      label: `Producing… by ${ep.claimed_by || 'worker'} · claimed ${minsAgo(ep.claimed_at)} · hb ${minsAgo(ep.heartbeat_at)}`,
+                    }
+                  : {
+                      bg: 'rgba(245,158,11,0.16)',
+                      border: 'rgba(245,158,11,0.5)',
+                      color: '#fcd34d',
+                      label: ep.queued_at ? `Queued (${minsAgo(ep.queued_at)}) — waiting for production account` : 'Pending — ready to queue',
+                    };
 
           return (
             <div
@@ -154,14 +318,18 @@ export default function V3ProductionQueue({
               className="card"
               style={{
                 opacity: ep.skipped ? 0.55 : 1,
-                borderColor: ep.approved ? 'rgba(34, 197, 94, 0.35)' : 'var(--border)',
+                borderColor: ep.needs_attention
+                  ? 'rgba(239, 68, 68, 0.65)'
+                  : prodStatus === 'approved'
+                    ? 'rgba(34, 197, 94, 0.35)'
+                    : 'var(--border)',
                 display: 'flex',
                 flexDirection: 'column',
-                gap: 12,
+                gap: 10,
               }}
             >
-              {/* Card Header: Time Slot + Title + Badges */}
-              <div className="row" style={{ justifyContent: 'space-between', alignItems: 'flex-start' }}>
+              {/* Card Header */}
+              <div className="row" style={{ justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
                 <div className="row" style={{ gap: 10 }}>
                   <span
                     style={{
@@ -189,24 +357,55 @@ export default function V3ProductionQueue({
                   </div>
                 </div>
 
-                <div className="row" style={{ gap: 6 }}>
-                  {ep.approved ? (
-                    <span className="pill ok">APPROVED ✓</span>
-                  ) : (
-                    <span className="pill">PENDING</span>
-                  )}
-                  {exportStatus === 'done' && (
+                <div className="row" style={{ gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                  <span
+                    style={{
+                      background: statusBadgeStyle.bg,
+                      border: `1px solid ${statusBadgeStyle.border}`,
+                      color: statusBadgeStyle.color,
+                      borderRadius: 999,
+                      padding: '3px 9px',
+                      fontSize: 11,
+                      fontWeight: 600,
+                    }}
+                  >
+                    {statusBadgeStyle.label}
+                  </span>
+                  {ep.needs_attention && (
                     <span
-                      className="pill ok"
-                      style={{ background: 'rgba(245, 194, 107, 0.15)', color: '#f5c26b', borderColor: '#f5c26b' }}
+                      style={{
+                        background: 'rgba(239,68,68,0.2)',
+                        border: '1px solid #ef4444',
+                        color: '#fca5a5',
+                        borderRadius: 999,
+                        padding: '3px 8px',
+                        fontSize: 11,
+                        fontWeight: 700,
+                      }}
                     >
-                      READY
+                      Needs Attention ({ep.attempt_count}/3)
                     </span>
                   )}
                 </div>
               </div>
 
-              {/* Card Body: Mini Animation Preview + 4 Pipeline Status Pills */}
+              {/* Redo Reason Banner */}
+              {ep.redo_reason && (
+                <div
+                  style={{
+                    padding: '6px 10px',
+                    borderRadius: 6,
+                    background: 'rgba(239, 68, 68, 0.14)',
+                    border: '1px solid rgba(239, 68, 68, 0.45)',
+                    color: '#fca5a5',
+                    fontSize: 11.5,
+                  }}
+                >
+                  <strong>Redo:</strong> {ep.redo_reason}
+                </div>
+              )}
+
+              {/* Card Body: Mini Preview + Status Pills + Scene Spec summary */}
               <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
                 <div
                   style={{
@@ -233,40 +432,61 @@ export default function V3ProductionQueue({
                   )}
                 </div>
 
-                <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <div className="row" style={{ gap: 6 }}>
-                    <span className={`pill ${animStatus === 'approved' ? 'ok' : ''}`}>
-                      Anim: {animStatus}
-                    </span>
-                    <span className={`pill ${audioStatus === 'ready' ? 'ok' : ''}`}>
-                      MP3: {audioStatus}
-                    </span>
-                    <span className={`pill ${subsCount > 0 ? 'ok' : ''}`}>
-                      Subs: {subsStatus}
-                    </span>
-                    <span className={`pill ${exportStatus === 'done' ? 'ok' : ''}`}>
-                      Video: {exportStatus}
-                    </span>
+                <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 5 }}>
+                  <div className="row" style={{ gap: 5, flexWrap: 'wrap' }}>
+                    <span className={`pill ${animStatus === 'approved' ? 'ok' : ''}`}>Anim: {animStatus}</span>
+                    <span className={`pill ${audioStatus === 'ready' ? 'ok' : ''}`}>MP3: {audioStatus}</span>
+                    <span className={`pill ${subsCount > 0 ? 'ok' : ''}`}>Subs: {subsCount > 0 ? `${subsCount}` : 'pending'}</span>
+                    <span className={`pill ${exportStatus === 'done' ? 'ok' : ''}`}>Video: {exportStatus}</span>
+                    <span className="pill">Attempts: {ep.attempt_count || 0}/3</span>
                   </div>
-                  <div style={{ fontSize: 11, color: 'var(--dim)' }}>
-                    ID: <code>{ep.id}</code> • {ep.rounds || 1}x Round(s)
+                  {ep.scene_spec?.place && (
+                    <div style={{ fontSize: 11, color: 'var(--muted)' }}>
+                      Scene: {ep.scene_spec.place} ({ep.scene_spec.time_of_day}) • {ep.scene_spec.colour}
+                    </div>
+                  )}
+                  <div style={{ fontSize: 10.5, color: 'var(--dim)' }}>
+                    ID: <code>{ep.id}</code>
+                    {lastLog ? ` • Last: ${lastLog.from}→${lastLog.to} (${lastLog.actor}${lastLog.note ? `: ${lastLog.note}` : ''})` : ''}
                   </div>
                 </div>
               </div>
 
-              {/* Card Action Bar (BDS Broadcast Admin style) */}
+              {/* Card Action Bar */}
               <div
                 className="row"
                 style={{
                   justifyContent: 'space-between',
                   paddingTop: 10,
                   borderTop: '1px solid var(--border)',
+                  flexWrap: 'wrap',
+                  gap: 6,
                 }}
               >
-                <div className="row" style={{ gap: 6 }}>
+                <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    className="btn btn-xs"
+                    disabled={prodStatus === 'approved'}
+                    onClick={() => handleAutoProduceSingle(ep)}
+                    style={{
+                      background: prodStatus === 'approved' ? undefined : 'linear-gradient(135deg, rgba(6,182,212,0.22), rgba(139,92,246,0.28))',
+                      borderColor: prodStatus === 'approved' ? undefined : 'rgba(139,92,246,0.6)',
+                      color: prodStatus === 'approved' ? undefined : '#e9d5ff',
+                    }}
+                    title="Queue this episode for Production Muse accounts"
+                  >
+                    <Bot size={12} /> AI Auto-Produce
+                  </button>
+
                   <button
                     className={`btn btn-xs ${ep.approved ? '' : 'btn-primary'}`}
-                    onClick={() => onUpdateEpisode(ep.id, { approved: !ep.approved, skipped: false })}
+                    onClick={() =>
+                      onUpdateEpisode(ep.id, {
+                        approved: !ep.approved,
+                        production_status: !ep.approved ? 'approved' : 'pending',
+                        skipped: false,
+                      })
+                    }
                   >
                     {ep.approved ? (
                       <>
@@ -279,16 +499,26 @@ export default function V3ProductionQueue({
                     )}
                   </button>
 
+                  {prodStatus !== 'approved' && (
+                    <button className="btn btn-xs" onClick={() => handleRedo(ep)} title="Reject & request Redo with reason">
+                      <RotateCcw size={12} color="#f87171" /> Redo
+                    </button>
+                  )}
+
+                  {prodStatus === 'claimed' && (
+                    <button className="btn btn-xs" onClick={() => handleReleaseClaim(ep)} title="Force release stale/stuck claim">
+                      <Unlock size={12} color="#fbbf24" /> Release Claim
+                    </button>
+                  )}
+
                   <button className="btn btn-xs" onClick={() => onOpenAnimationReview(ep)}>
-                    <Film size={12} color="#22d3ee" /> 1. Animation Review
+                    <Film size={12} color="#22d3ee" /> 1. Anim
                   </button>
-
                   <button className="btn btn-xs" onClick={() => onOpenUnifiedEditor(ep)}>
-                    <Sliders size={12} color="#f5c26b" /> 2. 3-in-1 Editor
+                    <Sliders size={12} color="#f5c26b" /> 2. Editor
                   </button>
-
                   <button className="btn btn-xs" onClick={() => onOpenThumbnail(ep)}>
-                    <ImageIcon size={12} /> 3. Thumbnail
+                    <ImageIcon size={12} /> 3. Thumb
                   </button>
 
                   {ep.export?.downloadVideoUrl && (

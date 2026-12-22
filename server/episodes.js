@@ -396,6 +396,16 @@ export function createEpisodeManager(dataDir) {
             : 'pending';
       migrated = true;
     }
+    if (ep.claimed_by === undefined) { ep.claimed_by = null; migrated = true; }
+    if (ep.claimed_at === undefined) { ep.claimed_at = null; migrated = true; }
+    if (ep.heartbeat_at === undefined) { ep.heartbeat_at = null; migrated = true; }
+    if (ep.queued_at === undefined) { ep.queued_at = null; migrated = true; }
+    if (ep.attempt_count === undefined) { ep.attempt_count = 0; migrated = true; }
+    if (ep.redo_reason === undefined) { ep.redo_reason = null; migrated = true; }
+    if (ep.animation_id === undefined) { ep.animation_id = ep.animation?.file || null; migrated = true; }
+    if (ep.produced_by === undefined) { ep.produced_by = null; migrated = true; }
+    if (ep.needs_attention === undefined) { ep.needs_attention = false; migrated = true; }
+    if (!Array.isArray(ep.production_logs)) { ep.production_logs = []; migrated = true; }
   }
 
   for (let i = 0; i < PARITTA_SCENE_SPECS.length; i++) {
@@ -452,16 +462,190 @@ export function createEpisodeManager(dataDir) {
   }
   if (migrated) store.write(state);
 
+  const STALE_MS = 30 * 60 * 1000;
+  const MAX_ATTEMPTS = 3;
+
+  function appendLog(ep, fromStatus, toStatus, actor = 'system', note = '') {
+    if (!Array.isArray(ep.production_logs)) ep.production_logs = [];
+    ep.production_logs.push({
+      ts: new Date().toISOString(),
+      from: fromStatus,
+      to: toStatus,
+      actor: String(actor || 'system'),
+      note: String(note || ''),
+    });
+    if (ep.production_logs.length > 30) {
+      ep.production_logs = ep.production_logs.slice(-30);
+    }
+  }
+
   function save() {
     store.write(state);
   }
 
+  // Lazy + background stale-claim sweep (heartbeat > 30 min -> reset to pending, keep attempt_count)
+  function reclaimStaleClaims(staleMs = STALE_MS) {
+    const nowMs = Date.now();
+    let changed = 0;
+    for (const ep of state.episodes) {
+      if (ep.production_status !== 'claimed') continue;
+      const refIso = ep.heartbeat_at || ep.claimed_at;
+      const refMs = refIso ? Date.parse(refIso) : 0;
+      if (!refMs || nowMs - refMs > staleMs) {
+        const prevAcc = ep.claimed_by || 'unknown';
+        ep.production_status = 'pending';
+        ep.claimed_by = null;
+        ep.claimed_at = null;
+        ep.heartbeat_at = null;
+        if ((ep.attempt_count || 0) >= MAX_ATTEMPTS) {
+          ep.needs_attention = true;
+        }
+        ep.updatedAt = nowMs;
+        appendLog(ep, 'claimed', 'pending', 'system', `reclaimed stale claim from ${prevAcc}`);
+        changed++;
+      }
+    }
+    if (changed > 0) save();
+    return changed;
+  }
+
   function list() {
+    reclaimStaleClaims();
     return [...state.episodes].sort((a, b) => (a.slotTime || '').localeCompare(b.slotTime || ''));
   }
 
   function get(id) {
+    reclaimStaleClaims();
     return state.episodes.find((e) => e.id === id) || null;
+  }
+
+  // Atomic compare-and-swap claim (Node single-threaded sync write guarantees no interleaving!)
+  function claim(id, accountLabel) {
+    reclaimStaleClaims();
+    const acc = String(accountLabel || '').trim();
+    if (!acc) return { ok: false, reason: 'missing_account_label' };
+    const ep = state.episodes.find((e) => e.id === id);
+    if (!ep) return { ok: false, reason: 'not_found' };
+    if (ep.needs_attention) {
+      return { ok: false, reason: 'needs_attention', attempt_count: ep.attempt_count || 0 };
+    }
+    if (ep.production_status === 'claimed') {
+      return { ok: false, reason: 'already_claimed', claimed_by: ep.claimed_by };
+    }
+    if (ep.production_status !== 'pending') {
+      return { ok: false, reason: `not_pending_${ep.production_status}`, production_status: ep.production_status };
+    }
+    const nowIso = new Date().toISOString();
+    ep.production_status = 'claimed';
+    ep.claimed_by = acc;
+    ep.claimed_at = nowIso;
+    ep.heartbeat_at = nowIso;
+    ep.attempt_count = (ep.attempt_count || 0) + 1;
+    ep.updatedAt = Date.now();
+    appendLog(ep, 'pending', 'claimed', acc, `attempt #${ep.attempt_count}`);
+    save();
+    return { ok: true, episode: ep };
+  }
+
+  function heartbeat(id, accountLabel) {
+    const acc = String(accountLabel || '').trim();
+    const ep = state.episodes.find((e) => e.id === id);
+    if (!ep) return { ok: false, reason: 'not_found' };
+    if (ep.production_status !== 'claimed') {
+      return { ok: false, reason: 'not_claimed', production_status: ep.production_status };
+    }
+    if (ep.claimed_by !== acc) {
+      return { ok: false, reason: 'not_claimant', claimed_by: ep.claimed_by };
+    }
+    const nowIso = new Date().toISOString();
+    ep.heartbeat_at = nowIso;
+    ep.updatedAt = Date.now();
+    save();
+    return { ok: true, episode_id: ep.id, heartbeat_at: nowIso };
+  }
+
+  function queueEpisode(id, actor = 'user') {
+    const ep = state.episodes.find((e) => e.id === id);
+    if (!ep) return { ok: false, reason: 'not_found' };
+    if (ep.production_status === 'approved' || ep.approved) {
+      return { ok: false, reason: 'already_approved' };
+    }
+    const prev = ep.production_status || 'pending';
+    const nowIso = new Date().toISOString();
+    ep.production_status = 'pending';
+    ep.queued_at = nowIso;
+    ep.claimed_by = null;
+    ep.claimed_at = null;
+    ep.heartbeat_at = null;
+    ep.needs_attention = false;
+    ep.attempt_count = 0;
+    ep.updatedAt = Date.now();
+    appendLog(ep, prev, 'pending', actor, 'queued via AI Auto-Produce');
+    save();
+    return { ok: true, episode: ep };
+  }
+
+  function bulkQueue(dailyCap = 6, actor = 'user') {
+    reclaimStaleClaims();
+    const cap = Math.max(1, Math.min(50, Number(dailyCap) || 6));
+    const nowIso = new Date().toISOString();
+    const queuedIds = [];
+    for (const ep of state.episodes) {
+      if (queuedIds.length >= cap) break;
+      if (ep.approved || ep.skipped) continue;
+      if (ep.production_status === 'approved' || ep.production_status === 'claimed' || ep.production_status === 'uploaded') continue;
+      if (!ep.scene_spec || !ep.scene_spec.place) continue;
+      const prev = ep.production_status || 'pending';
+      ep.production_status = 'pending';
+      ep.queued_at = nowIso;
+      ep.claimed_by = null;
+      ep.claimed_at = null;
+      ep.heartbeat_at = null;
+      ep.needs_attention = false;
+      ep.attempt_count = 0;
+      ep.updatedAt = Date.now();
+      appendLog(ep, prev, 'pending', actor, 'bulk queued via AI Auto-Produce');
+      queuedIds.push(ep.id);
+    }
+    if (queuedIds.length > 0) save();
+    return { ok: true, queued_count: queuedIds.length, queued_ids: queuedIds };
+  }
+
+  function markRedo(id, reason = '', actor = 'master-brain') {
+    const ep = state.episodes.find((e) => e.id === id);
+    if (!ep) return { ok: false, reason: 'not_found' };
+    const prev = ep.production_status || 'uploaded';
+    const cleanReason = String(reason || 'QA failed — please regenerate per scene_spec').trim();
+    ep.production_status = 'pending';
+    ep.approved = false;
+    ep.redo_reason = cleanReason;
+    ep.claimed_by = null;
+    ep.claimed_at = null;
+    ep.heartbeat_at = null;
+    ep.queued_at = new Date().toISOString();
+    if ((ep.attempt_count || 0) >= MAX_ATTEMPTS) {
+      ep.needs_attention = true;
+    }
+    ep.updatedAt = Date.now();
+    appendLog(ep, prev, 'redo->pending', actor, cleanReason);
+    save();
+    return { ok: true, episode: ep };
+  }
+
+  function releaseClaim(id, actor = 'admin') {
+    const ep = state.episodes.find((e) => e.id === id);
+    if (!ep) return { ok: false, reason: 'not_found' };
+    const prevAcc = ep.claimed_by || 'none';
+    const prev = ep.production_status || 'claimed';
+    ep.production_status = 'pending';
+    ep.claimed_by = null;
+    ep.claimed_at = null;
+    ep.heartbeat_at = null;
+    ep.needs_attention = false;
+    ep.updatedAt = Date.now();
+    appendLog(ep, prev, 'pending', actor, `manual claim release (was ${prevAcc})`);
+    save();
+    return { ok: true, episode: ep };
   }
 
   function create(payload = {}) {
@@ -485,6 +669,16 @@ export function createEpisodeManager(dataDir) {
         payload.production_status,
         payload.animationFile ? 'uploaded' : 'pending'
       ),
+      claimed_by: null,
+      claimed_at: null,
+      heartbeat_at: null,
+      queued_at: payload.queued_at || null,
+      attempt_count: 0,
+      redo_reason: null,
+      animation_id: payload.animationFile || null,
+      produced_by: null,
+      needs_attention: false,
+      production_logs: [],
       scene_spec: normalizeSceneSpec(payload.scene_spec, titleMm, titleEn),
       animation: {
         status: payload.animationFile ? 'review' : 'pending',
@@ -522,10 +716,31 @@ export function createEpisodeManager(dataDir) {
     return ep;
   }
 
-  function update(id, patch = {}) {
+  function update(id, patch = {}, opts = {}) {
     const idx = state.episodes.findIndex((e) => e.id === id);
     if (idx === -1) return null;
     const cur = state.episodes[idx];
+
+    // Guard 1.3: reject direct claim bypass via MCP update_episode
+    if (opts.fromMcp && patch.production_status === 'claimed') {
+      throw new Error('Cannot set production_status="claimed" via update_episode. Use claim_episode(episode_id, account_label) for atomic locking.');
+    }
+
+    // Guard 1.3: reject animation_id link from non-claimant when episode is claimed (unless masterOverride)
+    const isLinkingAnim = Boolean(patch.animation?.file && patch.animation.file !== cur.animation?.file);
+    if (opts.fromMcp && isLinkingAnim && cur.production_status === 'claimed' && !opts.masterOverride) {
+      const caller = String(opts.accountLabel || '').trim();
+      if (!caller || caller !== cur.claimed_by) {
+        throw new Error(`Rejected: episode is claimed by "${cur.claimed_by}". Only claiming account may link animation_id (pass account_label="${cur.claimed_by}" or master_override=true).`);
+      }
+    }
+
+    // Handle redo -> immediately return to pending with redo_reason preserved & claimed_by cleared
+    if (patch.production_status === 'redo') {
+      const res = markRedo(id, patch.redo_reason || opts.redoReason || '', opts.accountLabel || 'master-brain');
+      return res.episode;
+    }
+
     const nextSceneSpec = patch.scene_spec
       ? normalizeSceneSpec(
           { ...(cur.scene_spec || {}), ...patch.scene_spec },
@@ -534,14 +749,47 @@ export function createEpisodeManager(dataDir) {
         )
       : cur.scene_spec || null;
 
-    let nextProdStatus = cur.production_status || 'pending';
+    const prevProdStatus = cur.production_status || 'pending';
+    let nextProdStatus = prevProdStatus;
+    let nextClaimedBy = cur.claimed_by ?? null;
+    let nextClaimedAt = cur.claimed_at ?? null;
+    let nextHeartbeatAt = cur.heartbeat_at ?? null;
+    let nextRedoReason = patch.redo_reason !== undefined ? patch.redo_reason : (cur.redo_reason ?? null);
+    let nextProducedBy = cur.produced_by ?? null;
+    let nextAnimId = cur.animation_id ?? (cur.animation?.file || null);
+    let nextNeedsAttention = patch.needs_attention !== undefined ? Boolean(patch.needs_attention) : Boolean(cur.needs_attention);
+
     if (patch.production_status !== undefined) {
       nextProdStatus = normalizeProductionStatus(patch.production_status, nextProdStatus);
-    } else if (patch.animation?.file && patch.animation.file !== cur.animation?.file) {
-      // Auto-mark uploaded when an animation is newly attached (unless explicitly approved)
+    } else if (isLinkingAnim) {
       nextProdStatus = patch.animation?.status === 'approved' ? 'approved' : 'uploaded';
     } else if (patch.animation?.status === 'approved') {
       nextProdStatus = 'approved';
+    }
+
+    if (isLinkingAnim) {
+      nextAnimId = patch.animation.file;
+      nextProducedBy = opts.accountLabel || cur.claimed_by || cur.produced_by || 'studio';
+      nextClaimedBy = null;
+      nextClaimedAt = null;
+      nextHeartbeatAt = null;
+      nextRedoReason = null;
+      nextNeedsAttention = false;
+    }
+
+    if (nextProdStatus === 'approved') {
+      nextClaimedBy = null;
+      nextClaimedAt = null;
+      nextHeartbeatAt = null;
+      nextRedoReason = null;
+      nextNeedsAttention = false;
+    }
+
+    if (nextProdStatus === 'pending' && prevProdStatus === 'claimed') {
+      nextClaimedBy = null;
+      nextClaimedAt = null;
+      nextHeartbeatAt = null;
+      if ((cur.attempt_count || 0) >= MAX_ATTEMPTS) nextNeedsAttention = true;
     }
 
     const next = {
@@ -550,6 +798,13 @@ export function createEpisodeManager(dataDir) {
       id: cur.id,
       updatedAt: Date.now(),
       production_status: nextProdStatus,
+      claimed_by: nextClaimedBy,
+      claimed_at: nextClaimedAt,
+      heartbeat_at: nextHeartbeatAt,
+      redo_reason: nextRedoReason,
+      animation_id: nextAnimId,
+      produced_by: nextProducedBy,
+      needs_attention: nextNeedsAttention,
       scene_spec: nextSceneSpec,
       animation: patch.animation ? { ...cur.animation, ...patch.animation } : cur.animation,
       audio: patch.audio ? { ...cur.audio, ...patch.audio } : cur.audio,
@@ -558,6 +813,17 @@ export function createEpisodeManager(dataDir) {
       export: patch.export ? { ...cur.export, ...patch.export } : cur.export,
       youtube: patch.youtube ? { ...(cur.youtube || {}), ...patch.youtube } : (cur.youtube || {}),
     };
+
+    if (nextProdStatus !== prevProdStatus || isLinkingAnim) {
+      appendLog(
+        next,
+        prevProdStatus,
+        nextProdStatus,
+        opts.accountLabel || cur.claimed_by || 'studio',
+        isLinkingAnim ? `linked ${patch.animation.file}` : (patch.redo_reason || '')
+      );
+    }
+
     state.episodes[idx] = next;
     save();
     return next;
@@ -573,5 +839,18 @@ export function createEpisodeManager(dataDir) {
     return false;
   }
 
-  return { list, get, create, update, remove };
+  return {
+    list,
+    get,
+    create,
+    update,
+    remove,
+    claim,
+    heartbeat,
+    reclaimStaleClaims,
+    queueEpisode,
+    bulkQueue,
+    markRedo,
+    releaseClaim,
+  };
 }
