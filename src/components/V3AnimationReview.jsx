@@ -104,7 +104,8 @@ export default function V3AnimationReview({
         return;
       }
       setRevisionNote('');
-      setRevFeedback('Revision queued (pending) — Production account cron က ~30 min အတွင်း အလိုအလျောက် ပြန်ထုတ်ပေးပါမယ်။');
+      const ownerNote = d.episode?.assigned_to ? ` (Owner: ${d.episode.assigned_to})` : '';
+      setRevFeedback(`Revision queued (pending)${ownerNote} — Staggered cron (~5 min) အတွင်း owner account က အလိုအလျောက် ပြန်ထုတ်ပေးပါမယ်။`);
       if (onRefresh) await onRefresh();
     } catch (err) {
       setRevFeedback(`Error: ${err.message || String(err)}`);
@@ -137,6 +138,23 @@ export default function V3AnimationReview({
     }
   };
 
+  const ownerStaleHours = episode.queued_at ? (Date.now() - Date.parse(episode.queued_at)) / 3600000 : 0;
+  const canReleaseOwner = Boolean(
+    episode.assigned_to &&
+    (ownerStaleHours > 2 || (episode.attempt_count || 0) >= 3)
+  );
+  const releaseOwnerReason =
+    ownerStaleHours > 2
+      ? `Owner ${episode.assigned_to} no pickup > 2h`
+      : `Attempt ${episode.attempt_count || 0}/3 reached`;
+
+  const handleReleaseOwner = async () => {
+    const ok = window.confirm(`Release owner "${episode.assigned_to}" (${releaseOwnerReason}) so any production account can claim this redo?`);
+    if (!ok) return;
+    const resp = await fetch(`/api/episodes/${episode.id}/release-owner`, { method: 'POST' });
+    if (resp.ok && onRefresh) await onRefresh();
+  };
+
   const prodBadge = episode.needs_attention
     ? { bg: 'rgba(239,68,68,0.2)', border: '#ef4444', color: '#fca5a5', text: `Needs Attention (Attempt ${episode.attempt_count || 0})` }
     : prodStatus === 'approved'
@@ -154,7 +172,9 @@ export default function V3AnimationReview({
               bg: 'rgba(245,158,11,0.16)',
               border: 'rgba(245,158,11,0.5)',
               color: '#fcd34d',
-              text: `Pending (Queued${episode.queued_at ? ` ${minsAgo(episode.queued_at)}` : ''} — waiting for production account)`,
+              text: episode.assigned_to
+                ? `Pending — owner: ${episode.assigned_to}${episode.queued_at ? ` (${minsAgo(episode.queued_at)})` : ''}`
+                : `Pending (Queued${episode.queued_at ? ` ${minsAgo(episode.queued_at)}` : ''} — waiting for production account)`,
             };
 
   return (
@@ -209,10 +229,25 @@ export default function V3AnimationReview({
           }}
         >
           <strong>Active Revision / Redo Reason:</strong> {episode.redo_reason}
+          {episode.assigned_to && prodStatus === 'pending' && (
+            <span style={{ marginLeft: 10, color: '#fcd34d' }}>
+              (Owner-only redo: <strong>{episode.assigned_to}</strong>)
+            </span>
+          )}
           {prodStatus === 'claimed' && episode.claimed_by && (
             <span style={{ marginLeft: 10, color: '#93c5fd' }}>
               (Picked up by <strong>{episode.claimed_by}</strong> — claimed {minsAgo(episode.claimed_at)})
             </span>
+          )}
+          {canReleaseOwner && (
+            <button
+              className="btn btn-xs btn-danger"
+              onClick={handleReleaseOwner}
+              style={{ marginLeft: 12 }}
+              title={releaseOwnerReason}
+            >
+              Reassign / Release Owner ({releaseOwnerReason})
+            </button>
           )}
         </div>
       )}

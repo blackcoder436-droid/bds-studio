@@ -343,7 +343,7 @@ const MCP_TOOLS = [
   {
     name: 'claim_episode',
     description:
-      'Atomically claim a pending episode for animation production (compare-and-swap lock). Succeeds ONLY if production_status=="pending" and needs_attention==false. Sets production_status="claimed", claimed_by, claimed_at, heartbeat_at, and increments attempt_count. If ok:false, move to the next pending episode silently.',
+      'Atomically claim a pending episode for animation production (compare-and-swap lock). Succeeds ONLY if production_status=="pending", needs_attention==false, AND (assigned_to==null OR assigned_to==account_label). Owner-only redo: if assigned_to is set to another account, returns ok:false (assigned_to_owner_only) without mutating anything.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1480,6 +1480,7 @@ export function attachMcpEndpoint(app, deps) {
             redo_reason: e.redo_reason || null,
             animation_id: e.animation_id || e.animation?.file || null,
             produced_by: e.produced_by || null,
+            assigned_to: e.assigned_to || null,
             scene_spec: e.scene_spec || null,
             animation_status: e.animation?.status,
             animation_file: e.animation?.file,
@@ -1619,6 +1620,7 @@ export function attachMcpEndpoint(app, deps) {
           redo_reason: updated.redo_reason || null,
           animation_id: updated.animation_id || updated.animation?.file || null,
           produced_by: updated.produced_by || null,
+          assigned_to: updated.assigned_to || null,
           scene_spec: updated.scene_spec || null,
           subtitles_count: updated.subtitles?.segments?.length || 0,
           episode: updated,

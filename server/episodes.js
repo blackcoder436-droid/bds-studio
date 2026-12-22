@@ -404,6 +404,7 @@ export function createEpisodeManager(dataDir) {
     if (ep.redo_reason === undefined) { ep.redo_reason = null; migrated = true; }
     if (ep.animation_id === undefined) { ep.animation_id = ep.animation?.file || null; migrated = true; }
     if (ep.produced_by === undefined) { ep.produced_by = null; migrated = true; }
+    if (ep.assigned_to === undefined) { ep.assigned_to = null; migrated = true; }
     if (ep.needs_attention === undefined) { ep.needs_attention = false; migrated = true; }
     if (!Array.isArray(ep.production_logs)) { ep.production_logs = []; migrated = true; }
   }
@@ -463,6 +464,7 @@ export function createEpisodeManager(dataDir) {
   if (migrated) store.write(state);
 
   const STALE_MS = 30 * 60 * 1000;
+  const OWNER_STALE_MS = 2 * 60 * 60 * 1000;
   const MAX_ATTEMPTS = 3;
 
   function appendLog(ep, fromStatus, toStatus, actor = 'system', note = '', extra = {}) {
@@ -476,6 +478,7 @@ export function createEpisodeManager(dataDir) {
       actor: String(actor || 'system'),
       ...(extra.action ? { action: extra.action } : {}),
       ...(extra.reason ? { reason: extra.reason } : {}),
+      ...(extra.previous_owner ? { previous_owner: extra.previous_owner } : {}),
       note: String(note || ''),
     });
     if (ep.production_logs.length > 30) {
@@ -538,6 +541,14 @@ export function createEpisodeManager(dataDir) {
     }
     if (ep.production_status !== 'pending') {
       return { ok: false, reason: `not_pending_${ep.production_status}`, production_status: ep.production_status };
+    }
+    // Owner-only redo enforcement (2.1): if assigned_to is set, ONLY that owner may claim
+    if (ep.assigned_to && ep.assigned_to !== acc) {
+      return {
+        ok: false,
+        reason: `assigned_to_owner_only: ${ep.assigned_to}`,
+        assigned_to: ep.assigned_to,
+      };
     }
     const nowIso = new Date().toISOString();
     ep.production_status = 'claimed';
@@ -623,6 +634,7 @@ export function createEpisodeManager(dataDir) {
     ep.production_status = 'pending';
     ep.approved = false;
     ep.redo_reason = cleanReason;
+    ep.assigned_to = ep.produced_by || null;
     ep.claimed_by = null;
     ep.claimed_at = null;
     ep.heartbeat_at = null;
@@ -631,9 +643,55 @@ export function createEpisodeManager(dataDir) {
       ep.needs_attention = true;
     }
     ep.updatedAt = Date.now();
-    appendLog(ep, prev, 'redo->pending', actor, cleanReason);
+    appendLog(ep, prev, 'redo->pending', actor, cleanReason, { action: 'redo_requested', reason: cleanReason });
     save();
     return { ok: true, episode: ep };
+  }
+
+  // Reassign escape hatch (2.1): ONLY allowed when owner stale > 2h after queued_at OR attempt_count >= 3
+  function releaseOwner(id, actor = 'user') {
+    const idx = state.episodes.findIndex((e) => e.id === id);
+    if (idx === -1) return { ok: false, reason: 'not_found' };
+    const ep = state.episodes[idx];
+    if (!ep.assigned_to) return { ok: false, reason: 'no_assigned_owner' };
+
+    const queuedMs = ep.queued_at ? Date.parse(ep.queued_at) : 0;
+    const isStaleOwner = Boolean(queuedMs && Date.now() - queuedMs > OWNER_STALE_MS);
+    const isMaxAttempts = (ep.attempt_count || 0) >= MAX_ATTEMPTS;
+    if (!isStaleOwner && !isMaxAttempts) {
+      return {
+        ok: false,
+        reason: 'owner_not_stale_yet',
+        assigned_to: ep.assigned_to,
+        attempt_count: ep.attempt_count || 0,
+      };
+    }
+
+    const prevOwner = ep.assigned_to;
+    const prevStatus = ep.production_status || 'pending';
+    const next = {
+      ...ep,
+      assigned_to: null,
+      needs_attention: false,
+      production_status: 'pending',
+      claimed_by: null,
+      claimed_at: null,
+      heartbeat_at: null,
+      updatedAt: Date.now(),
+    };
+    appendLog(next, prevStatus, 'pending', actor, `owner released (was ${prevOwner})`, {
+      action: 'owner_released',
+      previous_owner: prevOwner,
+    });
+    const prevSnapshot = state.episodes[idx];
+    state.episodes[idx] = next;
+    try {
+      save();
+    } catch (err) {
+      state.episodes[idx] = prevSnapshot;
+      throw err;
+    }
+    return { ok: true, previous_owner: prevOwner, episode: next };
   }
 
   function releaseClaim(id, actor = 'admin') {
@@ -673,6 +731,7 @@ export function createEpisodeManager(dataDir) {
       approved: false,
       production_status: 'pending',
       redo_reason: cleanReason,
+      assigned_to: cur.produced_by || null,
       claimed_by: null,
       claimed_at: null,
       heartbeat_at: null,
@@ -716,6 +775,7 @@ export function createEpisodeManager(dataDir) {
       skipped: false,
       production_status: 'approved',
       redo_reason: null,
+      assigned_to: null,
       claimed_by: null,
       claimed_at: null,
       heartbeat_at: null,
@@ -769,6 +829,7 @@ export function createEpisodeManager(dataDir) {
       redo_reason: null,
       animation_id: payload.animationFile || null,
       produced_by: null,
+      assigned_to: null,
       needs_attention: false,
       production_logs: [],
       scene_spec: normalizeSceneSpec(payload.scene_spec, titleMm, titleEn),
@@ -863,6 +924,7 @@ export function createEpisodeManager(dataDir) {
     let nextHeartbeatAt = cur.heartbeat_at ?? null;
     let nextRedoReason = patch.redo_reason !== undefined ? patch.redo_reason : (cur.redo_reason ?? null);
     let nextProducedBy = cur.produced_by ?? null;
+    let nextAssignedTo = patch.assigned_to !== undefined ? patch.assigned_to : (cur.assigned_to ?? null);
     let nextAnimId = cur.animation_id ?? (cur.animation?.file || null);
     let nextNeedsAttention = patch.needs_attention !== undefined ? Boolean(patch.needs_attention) : Boolean(cur.needs_attention);
 
@@ -877,6 +939,7 @@ export function createEpisodeManager(dataDir) {
     if (isLinkingAnim) {
       nextAnimId = patch.animation.file;
       nextProducedBy = opts.accountLabel || cur.claimed_by || cur.produced_by || 'studio';
+      nextAssignedTo = null;
       nextClaimedBy = null;
       nextClaimedAt = null;
       nextHeartbeatAt = null;
@@ -885,6 +948,7 @@ export function createEpisodeManager(dataDir) {
     }
 
     if (nextProdStatus === 'approved') {
+      nextAssignedTo = null;
       nextClaimedBy = null;
       nextClaimedAt = null;
       nextHeartbeatAt = null;
@@ -911,6 +975,7 @@ export function createEpisodeManager(dataDir) {
       redo_reason: nextRedoReason,
       animation_id: nextAnimId,
       produced_by: nextProducedBy,
+      assigned_to: nextAssignedTo,
       needs_attention: nextNeedsAttention,
       scene_spec: nextSceneSpec,
       animation: patch.animation ? { ...cur.animation, ...patch.animation } : cur.animation,
@@ -959,6 +1024,7 @@ export function createEpisodeManager(dataDir) {
     bulkQueue,
     markRedo,
     releaseClaim,
+    releaseOwner,
     submitRevision,
     approveEpisode,
   };

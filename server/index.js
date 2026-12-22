@@ -288,6 +288,12 @@ app.post('/api/episodes/:id/release-claim', (req, res) => {
   res.json(result);
 });
 
+app.post('/api/episodes/:id/release-owner', (req, res) => {
+  const result = episodeManager.releaseOwner(req.params.id, 'user');
+  if (!result.ok) return res.status(400).json(result);
+  res.json(result);
+});
+
 app.post('/api/episodes/:id/revision', (req, res) => {
   try {
     const reason = String(req.body?.reason || '').trim();
