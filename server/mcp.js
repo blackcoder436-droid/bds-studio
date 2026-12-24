@@ -499,7 +499,7 @@ const MCP_TOOLS = [
   {
     name: 'import_audio_from_url',
     description:
-      'Download a Dhamma MP3 directly from an online URL (e.g. dhammadownload.com) into Studio Audio Library, optionally attach it to an episode_id, and auto-backup to 5TB Google Drive Audio_Library/.',
+      'Download a Dhamma MP3 directly from an online URL (e.g. dhammadownload.com) into Studio Audio Library, optionally attach it to an episode_id (marked audio.status="review"), and auto-backup to 5TB Google Drive Audio_Library/. IMPORTANT: ALWAYS call verify_audio(audio_id, episode_id) right after importing to verify the first 35s spoken Sutta matches before aligning or composing.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -509,6 +509,20 @@ const MCP_TOOLS = [
         backup_to_drive: { type: 'boolean', description: 'Backup to 5TB Google Drive Audio_Library (default true).' },
       },
       required: ['url'],
+    },
+  },
+  {
+    name: 'verify_audio',
+    description:
+      'Fast (~4s) first-35s Whisper content verification + duration sanity check for an MP3 in Studio. Returns duration_sec, transcript_preview of the opening 35s, and warnings (e.g. if duration >10 min sermon instead of a short Sutta chant). Master Brain MUST run this to confirm the MP3 actually recites the intended Sutta before aligning or composing.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        audio_id: { type: 'string', description: 'Audio filename in Studio uploads/.' },
+        episode_id: { type: 'string', description: 'Optional episode_id to save verification notes on.' },
+        expected_title: { type: 'string', description: 'Expected Sutta title / opening phrase hint.' },
+      },
+      required: ['audio_id'],
     },
   },
 ];
@@ -1850,6 +1864,24 @@ export function attachMcpEndpoint(app, deps) {
         });
         const d = await resp.json();
         if (!resp.ok) throw new Error(d.error || 'import_audio_from_url failed');
+        return d;
+      }
+
+      case 'verify_audio': {
+        const resp = await fetch(`http://127.0.0.1:${process.env.PORT || 3456}/api/audio/verify`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(getMcpToken() ? { Authorization: `Bearer ${getMcpToken()}` } : {}),
+          },
+          body: JSON.stringify({
+            audioFile: args.audio_id,
+            episodeId: args.episode_id || '',
+            expectedTitle: args.expected_title || '',
+          }),
+        });
+        const d = await resp.json();
+        if (!resp.ok) throw new Error(d.error || 'verify_audio failed');
         return d;
       }
 

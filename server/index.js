@@ -1629,12 +1629,20 @@ app.post('/api/import/audio-url', async (req, res) => {
     persistLibrary();
 
     let episode = null;
+    const durationWarnings = [];
+    if (duration > 600) {
+      durationWarnings.push(`Duration is ${(duration / 60).toFixed(1)} min — looks like a long talk/sermon rather than a single Sutta chant (1.5–10 min).`);
+    } else if (duration > 0 && duration < 20) {
+      durationWarnings.push(`Duration is very short (${duration}s) — may be incomplete.`);
+    }
+
     if (episodeId) {
       episode = episodeManager.update(episodeId, {
         audio: {
-          status: 'ready',
+          status: 'review',
           file: filename,
           url: `/uploads/${filename}`,
+          sourceUrl: rawUrl,
           duration,
         },
       });
@@ -1660,9 +1668,80 @@ app.post('/api/import/audio-url', async (req, res) => {
       name: displayName,
       duration,
       bytes: buf.length,
+      warnings: durationWarnings,
       driveBackup,
       episode,
     });
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
+});
+
+// Fast First-35s Whisper Audio Content Verification (prevents wrong Sutta/sermon MP3s)
+function getPythonExecutable() {
+  const candidates = [
+    path.join(ROOT_DIR, '.venv', 'bin', 'python'),
+    path.join(ROOT_DIR, '.venv', 'Scripts', 'python.exe'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
+
+async function runVerifyAudio(audioPath, expectedTitle = '') {
+  const py = getPythonExecutable();
+  const scriptPath = path.join(__dirname, 'verify_audio.py');
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      py,
+      [scriptPath, '--audio', audioPath, '--ffmpeg', ffmpegPath, '--sample-sec', '35', '--model', 'small', '--expected-title', expectedTitle],
+      { windowsHide: true }
+    );
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d) => { out += d.toString(); });
+    child.stderr.on('data', (d) => { err += d.toString(); });
+    child.on('close', (code) => {
+      try {
+        const line = out.trim().split(/\r?\n/).filter(Boolean).pop() || '{}';
+        const parsed = JSON.parse(line);
+        if (code !== 0 && !parsed.ok) return reject(new Error(parsed.error || err || 'verify_audio failed'));
+        resolve(parsed);
+      } catch {
+        reject(new Error(err || out || `verify_audio exited ${code}`));
+      }
+    });
+  });
+}
+
+app.post('/api/audio/verify', async (req, res) => {
+  try {
+    const audioFile = path.basename(String(req.body?.audioFile || ''));
+    const episodeId = String(req.body?.episodeId || '').trim();
+    const expectedTitle = String(req.body?.expectedTitle || '').trim();
+    if (!audioFile) return res.status(400).json({ error: 'audioFile is required' });
+    const fullPath = path.join(UPLOADS_DIR, audioFile);
+    if (!fs.existsSync(fullPath)) return res.status(404).json({ error: 'Audio file not found' });
+
+    const result = await runVerifyAudio(fullPath, expectedTitle);
+    if (episodeId) {
+      const cur = episodeManager.get(episodeId);
+      if (cur) {
+        episodeManager.update(episodeId, {
+          audio: {
+            ...(cur.audio || {}),
+            verify: {
+              transcript_preview: result.transcript_preview || '',
+              warnings: result.warnings || [],
+              duration_sec: result.duration_sec,
+              verifiedAt: new Date().toISOString(),
+            },
+          },
+        });
+      }
+    }
+    res.json(result);
   } catch (err) {
     res.status(500).json({ error: err.message || String(err) });
   }

@@ -69,6 +69,35 @@ export default function V3UnifiedEditor({
   const [mp3UrlInput, setMp3UrlInput] = useState('');
   const [importingUrl, setImportingUrl] = useState(false);
   const [urlImportMsg, setUrlImportMsg] = useState('');
+  const [verifyingAudio, setVerifyingAudio] = useState(false);
+  const [audioVerifyResult, setAudioVerifyResult] = useState(audio.verify || null);
+
+  useEffect(() => {
+    setAudioVerifyResult(audio.verify || null);
+  }, [episode.id, audio.file]);
+
+  const handleVerifyAudio = async () => {
+    if (!audio.file) return;
+    setVerifyingAudio(true);
+    try {
+      const resp = await fetch('/api/audio/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioFile: audio.file,
+          episodeId: episode.id,
+          expectedTitle: episode.burmeseTitle || '',
+        }),
+      });
+      const d = await resp.json();
+      if (resp.ok) {
+        setAudioVerifyResult(d);
+        if (onRefresh) await onRefresh();
+      }
+    } finally {
+      setVerifyingAudio(false);
+    }
+  };
 
   const handleImportMp3Url = async () => {
     const u = mp3UrlInput.trim();
@@ -675,7 +704,28 @@ export default function V3UnifiedEditor({
               >
                 URL
               </button>
+              <button
+                className="btn btn-xs"
+                disabled={!audio.file || verifyingAudio}
+                onClick={handleVerifyAudio}
+                title="Verify first 35s spoken content with Whisper to catch wrong Sutta/sermon MP3s"
+              >
+                {verifyingAudio ? 'Checking...' : 'Verify MP3'}
+              </button>
             </div>
+            {audioVerifyResult && (
+              <div style={{ marginTop: 6, padding: '6px 8px', background: 'var(--panel-2)', borderRadius: 6, border: '1px solid var(--border)', fontSize: 11, lineHeight: 1.45 }}>
+                <div style={{ color: 'var(--gold)', fontWeight: 600 }}>
+                  First 35s Audio Check ({audioVerifyResult.duration_sec ? `${audioVerifyResult.duration_sec}s` : ''}):
+                </div>
+                <div style={{ color: 'var(--text)', marginTop: 2 }}>
+                  {audioVerifyResult.transcript_preview || '(No speech text detected)'}
+                </div>
+                {(audioVerifyResult.warnings || []).map((w, idx) => (
+                  <div key={idx} style={{ color: '#fca5a5', marginTop: 3 }}>⚠️ {w}</div>
+                ))}
+              </div>
+            )}
             {urlImportOpen && (
               <div style={{ marginTop: 8, padding: 8, background: 'var(--panel-2)', borderRadius: 6, border: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <div className="row" style={{ gap: 6 }}>
