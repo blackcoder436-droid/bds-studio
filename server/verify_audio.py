@@ -68,11 +68,18 @@ def main():
         if ff.returncode != 0 or not os.path.exists(wav_path):
             raise RuntimeError("FFmpeg WAV extraction failed")
 
+        # Read 16kHz mono PCM16 WAV directly into float32 numpy array (100% bypasses PyAV metadata_errors bug!)
+        import wave
+        import numpy as np
+        with wave.open(wav_path, "rb") as wf:
+            pcm = wf.readframes(wf.getnframes())
+        audio_np = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+
         from faster_whisper import WhisperModel
 
         model = WhisperModel(args.model, device="cpu", compute_type="int8")
         segments, info = model.transcribe(
-            wav_path,
+            audio_np,
             language="my",
             vad_filter=False,
             condition_on_previous_text=False,
