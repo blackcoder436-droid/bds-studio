@@ -467,8 +467,21 @@ const MCP_TOOLS = [
       properties: {
         episode_id: { type: 'string', description: 'Optional episode_id to attach generated SRT segments to.' },
         audio_id: { type: 'string', description: 'Optional audio filename (defaults to episode audio).' },
-        chunk_minutes: { type: 'number', description: 'Chunk length in minutes (default 6).' },
+        chunk_minutes: { type: 'number', description: 'Chunk length in minutes (default 2).' },
       },
+    },
+  },
+  {
+    name: 'audit_and_fix_subtitles',
+    description:
+      'Run a full-file FFmpeg acoustic subtitle audit & auto-fix on an episode: snaps drifted cues to real vocal onset/offset, cleanly splits all >6s segments at Myanmar punctuation + internal breath pauses, and reports exact vocal coverage %, silent cues, and missing speech gaps.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        episode_id: { type: 'string', description: 'Episode ID to audit & fix.' },
+        apply_auto_fix: { type: 'boolean', description: 'Apply acoustic snap + >6s auto-split and save to episode (default true).' },
+      },
+      required: ['episode_id'],
     },
   },
   {
@@ -1926,7 +1939,7 @@ export function attachMcpEndpoint(app, deps) {
             episodeId: ep?.id || args.episode_id || '',
             referenceText: ep?.referenceText || '',
             title: ep?.burmeseTitle || '',
-            chunkMinutes: Number(args.chunk_minutes) || 6,
+            chunkMinutes: Number(args.chunk_minutes) || 2,
           }),
         });
         const d = await resp.json();
@@ -1936,6 +1949,32 @@ export function attachMcpEndpoint(app, deps) {
           job_id: d.jobId,
           status: 'running',
           note: 'Poll get_job(job_id) until done; subtitles auto-save to the episode.',
+        };
+      }
+
+      case 'audit_and_fix_subtitles': {
+        const ep = episodeManager.get(args.episode_id);
+        if (!ep) throw new Error(`Episode not found: ${args.episode_id}`);
+        const resp = await fetch(`http://127.0.0.1:${process.env.PORT || 3456}/api/subtitles/auto-fix`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(getMcpToken() ? { Authorization: `Bearer ${getMcpToken()}` } : {}),
+          },
+          body: JSON.stringify({
+            episodeId: ep.id,
+            applyAutoFix: args.apply_auto_fix !== false,
+          }),
+        });
+        const d = await resp.json();
+        if (!resp.ok) throw new Error(d.error || 'audit_and_fix_subtitles failed');
+        return {
+          ok: true,
+          episode_id: ep.id,
+          summary: d.summary,
+          silent_cues: d.silent_cues,
+          missing_speech_gaps: d.missing_speech_gaps,
+          still_long_cues: d.still_long_cues,
         };
       }
 

@@ -11,6 +11,7 @@ import ffprobeStatic from 'ffprobe-static';
 import { generateAssContent, generateSrtContent, getDefaultMyanmarFont } from './subtitles.js';
 import { transcribeAudioWithGemini, generateVisualWithGemini } from './ai.js';
 import { splitAudioIntoChunks, generateAiSrtForAudio } from './aiSrt.js';
+import { auditAndFixSubtitles, fillMissingSpeechGapsWithAi } from './subAudit.js';
 import { attachMcpEndpoint, checkWhisperAvailable, runWhisperAlignForApi, renderThumbnailV3 } from './mcp.js';
 import { attachMcpOAuth } from './mcpOAuth.js';
 import { createDiskStore } from './store.js';
@@ -1877,6 +1878,99 @@ app.post('/api/audio/split-chunks', async (req, res) => {
     });
 
     res.json({ ok: true, duration: totalDur, chunkMinutes, chunks: mapped });
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
+});
+
+// Full-File Acoustic Subtitle Audit + Auto-Fix (Snaps drifted cues + Auto-splits all >6s cues + Detects missing speech gaps)
+app.post('/api/subtitles/auto-fix', async (req, res) => {
+  try {
+    const episodeId = String(req.body?.episodeId || '').trim();
+    const ep = episodeId ? episodeManager.get(episodeId) : null;
+    const audioFile = path.basename(String(req.body?.audioFile || ep?.audio?.file || ''));
+    const segments = Array.isArray(req.body?.segments) ? req.body.segments : ep?.subtitles?.segments || [];
+    const applyAutoFix = req.body?.applyAutoFix !== false;
+    const maxSegSec = Math.max(4, Math.min(8, Number(req.body?.maxSegSec) || 5.8));
+
+    if (!audioFile) return res.status(400).json({ error: 'audioFile is required' });
+    const srcPath = path.join(UPLOADS_DIR, audioFile);
+    if (!fs.existsSync(srcPath)) return res.status(404).json({ error: 'Audio file not found' });
+
+    const totalDur = Number(((await probeDuration(srcPath)) || ep?.audio?.duration || 0).toFixed(2));
+    const report = await auditAndFixSubtitles({
+      audioPath: srcPath,
+      segments,
+      totalDur,
+      ffmpegBin: ffmpegPath || 'ffmpeg',
+      maxSegSec,
+      applyAutoFix,
+    });
+
+    if (ep && applyAutoFix) {
+      episodeManager.update(ep.id, {
+        subtitles: {
+          ...(ep.subtitles || {}),
+          status: report.segments.length ? 'ready' : 'pending',
+          segments: report.segments,
+        },
+      });
+    }
+
+    res.json(report);
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
+});
+
+// Fill ONLY missing vocal speech gaps detected by Auto-Audit using Gemini 3.5 Flash
+app.post('/api/subtitles/fill-gaps', async (req, res) => {
+  try {
+    const episodeId = String(req.body?.episodeId || '').trim();
+    const ep = episodeId ? episodeManager.get(episodeId) : null;
+    const audioFile = path.basename(String(req.body?.audioFile || ep?.audio?.file || ''));
+    const segments = Array.isArray(req.body?.segments) ? req.body.segments : ep?.subtitles?.segments || [];
+    const gaps = Array.isArray(req.body?.gaps) ? req.body.gaps : [];
+
+    if (!audioFile) return res.status(400).json({ error: 'audioFile is required' });
+    const srcPath = path.join(UPLOADS_DIR, audioFile);
+    if (!fs.existsSync(srcPath)) return res.status(404).json({ error: 'Audio file not found' });
+
+    const apiKey = getGeminiKey();
+    if (!apiKey) return res.status(400).json({ error: 'Gemini API key is required to fill missing gaps.' });
+
+    const filled = await fillMissingSpeechGapsWithAi({
+      audioPath: srcPath,
+      existingSegments: segments,
+      gaps,
+      apiKey,
+      title: ep?.burmeseTitle || '',
+      runFfmpeg,
+      ffmpegBin: ffmpegPath || 'ffmpeg',
+      tempDir: OUTPUTS_DIR,
+    });
+
+    const totalDur = Number(((await probeDuration(srcPath)) || ep?.audio?.duration || 0).toFixed(2));
+    const report = await auditAndFixSubtitles({
+      audioPath: srcPath,
+      segments: filled.segments,
+      totalDur,
+      ffmpegBin: ffmpegPath || 'ffmpeg',
+      maxSegSec: 5.8,
+      applyAutoFix: true,
+    });
+
+    if (ep) {
+      episodeManager.update(ep.id, {
+        subtitles: {
+          ...(ep.subtitles || {}),
+          status: report.segments.length ? 'ready' : 'pending',
+          segments: report.segments,
+        },
+      });
+    }
+
+    res.json({ ...report, added_cues: filled.addedCount });
   } catch (err) {
     res.status(500).json({ error: err.message || String(err) });
   }

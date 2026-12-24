@@ -22,6 +22,7 @@ import {
   Search,
   Sliders,
   ListVideo,
+  Wand2,
 } from 'lucide-react';
 
 function fmtTc(sec) {
@@ -79,6 +80,12 @@ export default function V3UnifiedEditor({
   const [aiSrtJob, setAiSrtJob] = useState(null);
   const [aiSrtErr, setAiSrtErr] = useState('');
 
+  // Full-File Acoustic Auto-Audit & Auto-Fix state
+  const [auditBusy, setAuditBusy] = useState(false);
+  const [fillGapsBusy, setFillGapsBusy] = useState(false);
+  const [auditReport, setAuditReport] = useState(null);
+  const [auditErr, setAuditErr] = useState('');
+
   const [burnFrameUrl, setBurnFrameUrl] = useState('');
   const [burnFont, setBurnFont] = useState('');
   const [burnBusy, setBurnBusy] = useState(false);
@@ -113,7 +120,69 @@ export default function V3UnifiedEditor({
     setAudioChunks([]);
     setSplitErr('');
     setImportOkMsg('');
+    setAuditReport(null);
+    setAuditErr('');
   }, [episode.id, episode?.audio?.file]);
+
+  const runAutoAuditAndFix = async () => {
+    if (!audio.file || !subs.length) return;
+    setAuditBusy(true);
+    setAuditErr('');
+    try {
+      const resp = await fetch('/api/subtitles/auto-fix', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          episodeId: episode.id,
+          audioFile: audio.file,
+          segments: subs,
+          applyAutoFix: true,
+          maxSegSec: 5.8,
+        }),
+      });
+      const d = await resp.json();
+      if (!resp.ok) throw new Error(d.error || 'Auto-Audit failed');
+      setAuditReport(d);
+      if (Array.isArray(d.segments)) {
+        setSegments(d.segments);
+      }
+      if (onRefresh) onRefresh();
+    } catch (err) {
+      setAuditErr(err.message || String(err));
+    } finally {
+      setAuditBusy(false);
+    }
+  };
+
+  const runFillMissingGaps = async () => {
+    const gaps = auditReport?.missing_speech_gaps || [];
+    if (!audio.file || !gaps.length) return;
+    setFillGapsBusy(true);
+    setAuditErr('');
+    try {
+      const resp = await fetch('/api/subtitles/fill-gaps', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          episodeId: episode.id,
+          audioFile: audio.file,
+          segments: subs,
+          gaps,
+        }),
+      });
+      const d = await resp.json();
+      if (!resp.ok) throw new Error(d.error || 'Fill missing gaps failed');
+      setAuditReport(d);
+      if (Array.isArray(d.segments)) {
+        setSegments(d.segments);
+      }
+      if (onRefresh) onRefresh();
+    } catch (err) {
+      setAuditErr(err.message || String(err));
+    } finally {
+      setFillGapsBusy(false);
+    }
+  };
 
   useEffect(() => {
     fetch('/api/config')
@@ -1611,6 +1680,20 @@ export default function V3UnifiedEditor({
               <Sparkles size={12} /> {aiSrtBusy ? aiSrtJob?.stage || 'AI Generating SRT...' : '1-Click AI SRT'}
             </button>
             <button
+              className="btn btn-xs"
+              style={{
+                background: 'linear-gradient(135deg, #059669, #10b981)',
+                color: '#fff',
+                borderColor: '#34d399',
+                fontWeight: 700,
+              }}
+              disabled={!audio.file || !subs.length || auditBusy}
+              onClick={runAutoAuditAndFix}
+              title="Scan entire MP3 acoustically: auto-split all >6s cues, snap drifted timings to real speech, and report any missing speech gaps"
+            >
+              <Wand2 size={12} /> {auditBusy ? 'Auditing & Fixing...' : 'Auto-Audit & Fix All'}
+            </button>
+            <button
               className={`btn btn-xs ${keyOpen ? 'btn-primary' : ''}`}
               onClick={() => setKeyOpen((v) => !v)}
               title={hasGeminiKey ? `Gemini Key Saved (${maskedKey})` : 'Set Gemini API Key'}
@@ -1742,6 +1825,92 @@ export default function V3UnifiedEditor({
         {aiSrtErr && (
           <div style={{ color: '#fca5a5', fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
             <AlertCircle size={14} /> {aiSrtErr}
+          </div>
+        )}
+
+        {auditErr && (
+          <div style={{ color: '#fca5a5', fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
+            <AlertCircle size={14} /> {auditErr}
+          </div>
+        )}
+
+        {/* Full-File Acoustic Audit Report Card */}
+        {auditReport?.summary && (
+          <div
+            className="asset-card"
+            style={{
+              padding: 9,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 7,
+              borderColor: 'rgba(16, 185, 129, 0.45)',
+              background: 'rgba(16, 185, 129, 0.06)',
+            }}
+          >
+            <div className="row" style={{ justifyContent: 'space-between', gap: 6 }}>
+              <strong style={{ fontSize: 12, color: '#34d399' }}>
+                ✅ Full-File Acoustic Audit &amp; Auto-Fix Report
+              </strong>
+              <button className="btn btn-xs" onClick={() => setAuditReport(null)}>Hide</button>
+            </div>
+            <div className="row" style={{ gap: 5, fontSize: 11 }}>
+              <span className="pill ok">Vocal Coverage: {auditReport.summary.vocal_coverage_pct}%</span>
+              <span className="pill ok">
+                &gt;6s Fixed: {auditReport.summary.long_before} → {auditReport.summary.long_after}
+              </span>
+              <span className="pill ok">Snapped: {auditReport.summary.acoustic_snapped} cues</span>
+              <span className="pill">
+                Total: {auditReport.summary.segments_before} → {auditReport.summary.segments_after}
+              </span>
+              <span className="pill">Sutta Pauses: {auditReport.summary.true_sutta_pauses_count}</span>
+            </div>
+
+            {auditReport.silent_cues?.length > 0 && (
+              <div style={{ fontSize: 11, color: '#fcd34d' }}>
+                <strong>⚠ {auditReport.silent_cues.length} Cues in Low Volume / Possible Drift (click to inspect):</strong>
+                <div className="row" style={{ gap: 4, marginTop: 4 }}>
+                  {auditReport.silent_cues.slice(0, 12).map((c) => (
+                    <button
+                      key={`${c.index}-${c.start}`}
+                      className="btn btn-xs"
+                      style={{ padding: '2px 6px', fontSize: 10.5, borderColor: '#f59e0b', color: '#fde68a' }}
+                      onClick={() => seekAndPlay(c.start, true)}
+                    >
+                      ▶ #{c.index} ({fmtTc(c.start)})
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {auditReport.missing_speech_gaps?.length > 0 && (
+              <div style={{ fontSize: 11, color: '#fca5a5' }}>
+                <div className="row" style={{ justifyContent: 'space-between', gap: 6 }}>
+                  <strong>⚠ {auditReport.missing_speech_gaps.length} Missing Speech Gaps (real chanting with no subtitle):</strong>
+                  {hasGeminiKey && (
+                    <button
+                      className="btn btn-primary btn-xs"
+                      disabled={fillGapsBusy}
+                      onClick={runFillMissingGaps}
+                    >
+                      <Sparkles size={11} /> {fillGapsBusy ? 'Filling Gaps with AI...' : `Fill ${auditReport.missing_speech_gaps.length} Gaps with AI`}
+                    </button>
+                  )}
+                </div>
+                <div className="row" style={{ gap: 4, marginTop: 4 }}>
+                  {auditReport.missing_speech_gaps.slice(0, 12).map((g, i) => (
+                    <button
+                      key={i}
+                      className="btn btn-xs"
+                      style={{ padding: '2px 6px', fontSize: 10.5, borderColor: '#ef4444', color: '#fca5a5' }}
+                      onClick={() => seekAndPlay(g.start, true)}
+                    >
+                      ▶ {fmtTc(g.start)}–{fmtTc(g.end)} ({g.speechSec}s vocal)
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
