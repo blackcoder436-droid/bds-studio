@@ -3,6 +3,7 @@ import cors from 'cors';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { spawn } from 'child_process';
 import ffmpegPath from 'ffmpeg-static';
@@ -79,11 +80,87 @@ function getMcpToken() {
   return (process.env.MCP_AUTH_TOKEN || '').trim();
 }
 
+function getAdminPassword() {
+  return (process.env.STUDIO_ADMIN_PASSWORD || '').trim();
+}
+
+const SESSION_SECRET = crypto
+  .createHash('sha256')
+  .update(getAdminPassword() || getMcpToken() || 'dhamma-studio-session')
+  .digest('hex');
+
+function signAdminSession(expMs) {
+  const payload = `admin.${expMs}`;
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('hex');
+  return `${payload}.${sig}`;
+}
+
+function verifyAdminCookie(cookieHeader = '') {
+  const pw = getAdminPassword();
+  if (!pw) return true; // Auth disabled until STUDIO_ADMIN_PASSWORD is set in .env
+  const match = String(cookieHeader || '').match(/(?:^|;\s*)dhamma_admin=([^;]+)/);
+  if (!match) return false;
+  const parts = decodeURIComponent(match[1]).split('.');
+  if (parts.length !== 3 || parts[0] !== 'admin') return false;
+  const expMs = Number(parts[1]);
+  if (!expMs || Date.now() > expMs) return false;
+  const expected = signAdminSession(expMs);
+  const a = Buffer.from(decodeURIComponent(match[1]), 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
 const app = express();
 const PORT = process.env.PORT || 3456;
 
 app.use(cors());
 app.use(express.json({ limit: '160mb' }));
+
+// Admin Auth endpoints (public)
+app.get('/api/auth/status', (req, res) => {
+  const required = Boolean(getAdminPassword());
+  res.json({
+    required,
+    authenticated: required ? verifyAdminCookie(req.headers.cookie) : true,
+  });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const pw = getAdminPassword();
+  if (!pw) return res.json({ ok: true, authenticated: true });
+  const supplied = String(req.body?.password || '');
+  const a = Buffer.from(supplied, 'utf8');
+  const b = Buffer.from(pw, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return res.status(401).json({ ok: false, error: 'Invalid admin password' });
+  }
+  const expMs = Date.now() + 14 * 24 * 60 * 60 * 1000;
+  const token = signAdminSession(expMs);
+  res.setHeader(
+    'Set-Cookie',
+    `dhamma_admin=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${14 * 86400}`
+  );
+  res.json({ ok: true, authenticated: true });
+});
+
+app.post('/api/auth/logout', (_, res) => {
+  res.setHeader('Set-Cookie', 'dhamma_admin=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+  res.json({ ok: true });
+});
+
+// Protect /api/* when STUDIO_ADMIN_PASSWORD is set (keep public hook, health, oauth callback, auth open!)
+app.use('/api', (req, res, next) => {
+  if (!getAdminPassword()) return next();
+  const openPaths = ['/health', '/production-queue/status', '/youtube/oauth2callback', '/auth/status', '/auth/login', '/auth/logout'];
+  if (openPaths.includes(req.path)) return next();
+  if (verifyAdminCookie(req.headers.cookie)) return next();
+  // Also allow Bearer MCP token for server-to-server calls
+  const authH = String(req.headers.authorization || '');
+  const mcpTok = getMcpToken();
+  if (mcpTok && authH === `Bearer ${mcpTok}`) return next();
+  return res.status(401).json({ error: 'Admin login required' });
+});
+
 app.use('/uploads', express.static(UPLOADS_DIR));
 app.use('/outputs', express.static(OUTPUTS_DIR));
 
@@ -431,6 +508,210 @@ app.post('/api/youtube/disconnect', (_, res) => {
   res.json(youtubeManager.disconnect());
 });
 
+app.get('/api/youtube/playlists', async (req, res) => {
+  try {
+    const origin = `${req.protocol}://${req.get('host')}`;
+    const playlists = await youtubeManager.listPlaylists(origin);
+    res.json({ ok: true, playlists });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message || String(err), playlists: [] });
+  }
+});
+
+app.get('/api/youtube/stats', async (req, res) => {
+  try {
+    const origin = `${req.protocol}://${req.get('host')}`;
+    const stats = await youtubeManager.getChannelStats(origin);
+    res.json({ ok: true, stats });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message || String(err), stats: null });
+  }
+});
+
+// ===== DISK USAGE & AUTO-CLEANUP + AI OPS + QA SHEET =====
+function getDirStats(dirPath) {
+  let bytes = 0;
+  let files = 0;
+  if (!fs.existsSync(dirPath)) return { bytes: 0, files: 0 };
+  const walk = (d) => {
+    for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+      const full = path.join(d, entry.name);
+      try {
+        if (entry.isDirectory()) walk(full);
+        else {
+          bytes += fs.statSync(full).size;
+          files += 1;
+        }
+      } catch {}
+    }
+  };
+  walk(dirPath);
+  return { bytes, files };
+}
+
+function getDiskUsageStats() {
+  const up = getDirStats(UPLOADS_DIR);
+  const out = getDirStats(OUTPUTS_DIR);
+  const dat = getDirStats(DATA_DIR);
+  const totalBytes = up.bytes + out.bytes + dat.bytes;
+  return {
+    uploads_mb: Number((up.bytes / 1048576).toFixed(1)),
+    uploads_files: up.files,
+    outputs_mb: Number((out.bytes / 1048576).toFixed(1)),
+    outputs_files: out.files,
+    data_mb: Number((dat.bytes / 1048576).toFixed(2)),
+    total_mb: Number((totalBytes / 1048576).toFixed(1)),
+  };
+}
+
+function cleanupOldOutputs({ tempMaxHours = 24, exportMaxDays = 7 } = {}) {
+  const now = Date.now();
+  let removedFiles = 0;
+  let freedBytes = 0;
+
+  // Protect currently active episode exports & thumbnails
+  const protectedPaths = new Set();
+  for (const ep of episodeManager.listReadOnly()) {
+    for (const rel of [ep.export?.videoUrl, ep.export?.mySrtUrl, ep.export?.enSrtUrl, ep.thumbnail?.url]) {
+      if (rel && rel.startsWith('/outputs/')) {
+        protectedPaths.add(path.resolve(OUTPUTS_DIR, rel.slice('/outputs/'.length)));
+      }
+    }
+  }
+
+  // 1. Clean temp preview/frame/QA folders > tempMaxHours
+  for (const sub of ['_sub_preview', '_thumb_frames', '_qa_sheets']) {
+    const dir = path.join(OUTPUTS_DIR, sub);
+    if (!fs.existsSync(dir)) continue;
+    for (const name of fs.readdirSync(dir)) {
+      const full = path.join(dir, name);
+      try {
+        const st = fs.statSync(full);
+        if (now - st.mtimeMs > tempMaxHours * 3600 * 1000) {
+          freedBytes += st.size;
+          fs.unlinkSync(full);
+          removedFiles += 1;
+        }
+      } catch {}
+    }
+  }
+
+  // 2. Clean old non-protected export job folders > exportMaxDays
+  if (fs.existsSync(OUTPUTS_DIR)) {
+    for (const entry of fs.readdirSync(OUTPUTS_DIR, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith('_') || entry.name === 'thumbs') continue;
+      const dir = path.join(OUTPUTS_DIR, entry.name);
+      try {
+        const st = fs.statSync(dir);
+        if (now - st.mtimeMs <= exportMaxDays * 86400 * 1000) continue;
+        const files = fs.readdirSync(dir).map((f) => path.resolve(dir, f));
+        if (files.some((f) => protectedPaths.has(f))) continue;
+        for (const f of files) {
+          try {
+            freedBytes += fs.statSync(f).size;
+            fs.unlinkSync(f);
+            removedFiles += 1;
+          } catch {}
+        }
+        fs.rmdirSync(dir);
+      } catch {}
+    }
+  }
+
+  return {
+    ok: true,
+    removed_files: removedFiles,
+    freed_mb: Number((freedBytes / 1048576).toFixed(2)),
+    disk: getDiskUsageStats(),
+  };
+}
+
+// Auto-cleanup sweep every 12 hours
+setInterval(() => {
+  try {
+    cleanupOldOutputs({ tempMaxHours: 24, exportMaxDays: 7 });
+  } catch {}
+}, 12 * 3600 * 1000);
+
+app.get('/api/system/disk', (_, res) => {
+  res.json({ ok: true, disk: getDiskUsageStats() });
+});
+
+app.post('/api/system/cleanup', (req, res) => {
+  const tempMaxHours = Number(req.body?.tempMaxHours ?? 1);
+  const exportMaxDays = Number(req.body?.exportMaxDays ?? 7);
+  res.json(cleanupOldOutputs({ tempMaxHours, exportMaxDays }));
+});
+
+app.get('/api/ai-ops', (_, res) => {
+  res.json({
+    ok: true,
+    ...episodeManager.getAiOpsStats(),
+    disk: getDiskUsageStats(),
+  });
+});
+
+async function generateAnimationQaSheet(mediaPath, slug = 'anim') {
+  if (!mediaPath || !fs.existsSync(mediaPath)) {
+    throw new Error('Animation file not found on server.');
+  }
+  const qaDir = path.join(OUTPUTS_DIR, '_qa_sheets');
+  fs.mkdirSync(qaDir, { recursive: true });
+  const info = await probeVideoInfo(mediaPath);
+  const dur = Number(info.durationSec) || 10;
+  const t1 = Math.min(0.5, Math.max(0, dur * 0.05));
+  const t2 = Math.min(Math.max(0.5, dur * 0.5), Math.max(0.5, dur - 0.5));
+  const t3 = Math.max(0.5, dur - 0.5);
+
+  const safeSlug = String(slug).replace(/[^a-zA-Z0-9_-]/g, '_');
+  const outName = `qa_${safeSlug}_${Date.now()}.jpg`;
+  const outPath = path.join(qaDir, outName);
+
+  // Build 3-frame side-by-side contact sheet (0.5s | 5.0s | 9.5s) at 640x360 each -> 1920x360!
+  await runFfmpeg([
+    '-y',
+    '-ss', String(t1.toFixed(2)), '-i', mediaPath,
+    '-ss', String(t2.toFixed(2)), '-i', mediaPath,
+    '-ss', String(t3.toFixed(2)), '-i', mediaPath,
+    '-filter_complex',
+    '[0:v]scale=640:360:force_original_aspect_ratio=increase,crop=640:360[f1];' +
+    '[1:v]scale=640:360:force_original_aspect_ratio=increase,crop=640:360[f2];' +
+    '[2:v]scale=640:360:force_original_aspect_ratio=increase,crop=640:360[f3];' +
+    '[f1][f2][f3]hstack=inputs=3[out]',
+    '-map', '[out]',
+    '-frames:v', '1',
+    '-q:v', '4',
+    outPath,
+  ]);
+
+  const buf = fs.readFileSync(outPath);
+  return {
+    qa_sheet_url: `/outputs/_qa_sheets/${outName}`,
+    qa_sheet_base64: buf.toString('base64'),
+    qa_sheet_mime: 'image/jpeg',
+    qa_sheet_bytes: buf.length,
+    sample_times_sec: [Number(t1.toFixed(2)), Number(t2.toFixed(2)), Number(t3.toFixed(2))],
+    duration_sec: dur,
+    width: info.width || 0,
+    height: info.height || 0,
+    aspect_ratio: info.width && info.height ? `${info.width}x${info.height}` : 'unknown',
+  };
+}
+
+app.get('/api/episodes/:id/qa-sheet', async (req, res) => {
+  try {
+    const ep = episodeManager.get(req.params.id);
+    if (!ep) return res.status(404).json({ error: 'Episode not found' });
+    const file = ep.animation?.file || ep.animation_id;
+    if (!file) return res.status(400).json({ error: 'Episode has no animation attached yet.' });
+    const mediaPath = path.join(UPLOADS_DIR, path.basename(file));
+    const sheet = await generateAnimationQaSheet(mediaPath, ep.id);
+    res.json({ ok: true, episode_id: ep.id, animation_id: file, ...sheet, qa_sheet_base64: undefined });
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
+});
+
 app.post('/api/youtube/upload', (req, res) => {
   const {
     episodeId = '',
@@ -440,6 +721,8 @@ app.post('/api/youtube/upload', (req, res) => {
     visibility = 'unlisted',
     categoryId = '22',
     publishAt = '',
+    playlistId = '',
+    firstComment = '',
   } = req.body || {};
 
   const ep = episodeManager.get(episodeId);
@@ -490,6 +773,8 @@ app.post('/api/youtube/upload', (req, res) => {
         visibility: visibility || ep.youtube?.visibility || 'unlisted',
         categoryId,
         publishAt,
+        playlistId: playlistId || ep.youtube?.playlistId || '',
+        firstComment: firstComment || '',
         fallbackOrigin: origin,
         onProgress: (pct, stage) => {
           jobState.progress = pct;
@@ -2050,7 +2335,10 @@ attachMcpEndpoint(app, {
   libraryMeta,
   persistLibrary,
   projectManager,
+  templateManager,
   episodeManager,
+  youtubeManager,
+  generateAnimationQaSheet,
   probeDuration,
   probeVideoInfo,
   runFfmpeg,

@@ -7,6 +7,9 @@ import {
   Image as ImageIcon,
   Layers,
   Youtube,
+  Activity,
+  Lock,
+  LogOut,
   Cpu,
   Plug,
   X,
@@ -16,6 +19,7 @@ import V3AnimationReview from './components/V3AnimationReview';
 import V3UnifiedEditor from './components/V3UnifiedEditor';
 import V3ThumbnailEditor from './components/V3ThumbnailEditor';
 import V3PublishHub from './components/V3PublishHub';
+import V3AiOps from './components/V3AiOps';
 import V3TemplateEditor from './components/V3TemplateEditor';
 
 export default function App() {
@@ -29,6 +33,44 @@ export default function App() {
   const [templates, setTemplates] = useState([]);
   const [activeTemplateId, setActiveTemplateId] = useState('');
   const [productionStandard, setProductionStandard] = useState(null);
+  const [authState, setAuthState] = useState({ checked: false, required: false, authenticated: true });
+  const [loginPw, setLoginPw] = useState('');
+  const [loginErr, setLoginErr] = useState('');
+
+  const checkAuth = useCallback(async () => {
+    try {
+      const r = await fetch('/api/auth/status');
+      const d = await r.json();
+      setAuthState({ checked: true, required: Boolean(d.required), authenticated: Boolean(d.authenticated) });
+      return Boolean(d.authenticated);
+    } catch {
+      setAuthState({ checked: true, required: false, authenticated: true });
+      return true;
+    }
+  }, []);
+
+  const handleLogin = async (e) => {
+    e.preventDefault();
+    setLoginErr('');
+    const r = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: loginPw }),
+    });
+    const d = await r.json();
+    if (r.ok && d.authenticated) {
+      setLoginPw('');
+      setAuthState({ checked: true, required: true, authenticated: true });
+      refreshAll();
+    } else {
+      setLoginErr(d.error || 'Invalid password');
+    }
+  };
+
+  const handleLogout = async () => {
+    await fetch('/api/auth/logout', { method: 'POST' });
+    setAuthState({ checked: true, required: true, authenticated: false });
+  };
 
   const refreshAll = useCallback(async () => {
     try {
@@ -69,8 +111,10 @@ export default function App() {
   };
 
   useEffect(() => {
-    refreshAll();
-  }, [refreshAll]);
+    checkAuth().then((ok) => {
+      if (ok) refreshAll();
+    });
+  }, [checkAuth, refreshAll]);
 
   const activeEpisode = episodes.find((e) => e.id === activeEpisodeId) || episodes[0] || null;
 
@@ -156,6 +200,35 @@ export default function App() {
     }
   };
 
+  if (authState.checked && authState.required && !authState.authenticated) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--bg)', padding: 20 }}>
+        <form className="card" onSubmit={handleLogin} style={{ width: '100%', maxWidth: 380, display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="row" style={{ gap: 8 }}>
+            <Lock size={18} color="var(--gold)" />
+            <strong style={{ fontSize: 16, color: 'var(--gold)' }}>ကြာရိပ်ဓမ္မ Studio — Admin Login</strong>
+          </div>
+          <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+            Enter your Studio Admin Password (set via <code>STUDIO_ADMIN_PASSWORD</code> in VPS <code>.env</code>).
+          </div>
+          <input
+            type="password"
+            className="input"
+            value={loginPw}
+            onChange={(e) => setLoginPw(e.target.value)}
+            placeholder="Admin Password"
+            autoFocus
+            required
+          />
+          {loginErr && <div style={{ color: '#fca5a5', fontSize: 12 }}>{loginErr}</div>}
+          <button type="submit" className="btn btn-primary" style={{ width: '100%' }}>
+            Sign In
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className="studio-root">
       <header className="topbar">
@@ -176,10 +249,40 @@ export default function App() {
             { id: 'editor', label: '2. 3-in-1 Editor', icon: Sliders },
             { id: 'thumbnail', label: '3. Thumbnail', icon: ImageIcon },
             { id: 'publish', label: '4. Publish (YouTube)', icon: Youtube },
+            { id: 'aiops', label: 'AI Ops', icon: Activity },
             { id: 'templates', label: 'Templates', icon: Layers },
           ].map((t) => {
             const Icon = t.icon;
-            return (
+            if (authState.checked && authState.required && !authState.authenticated) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--bg)', padding: 20 }}>
+        <form className="card" onSubmit={handleLogin} style={{ width: '100%', maxWidth: 380, display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="row" style={{ gap: 8 }}>
+            <Lock size={18} color="var(--gold)" />
+            <strong style={{ fontSize: 16, color: 'var(--gold)' }}>ကြာရိပ်ဓမ္မ Studio — Admin Login</strong>
+          </div>
+          <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+            Enter your Studio Admin Password (set via <code>STUDIO_ADMIN_PASSWORD</code> in VPS <code>.env</code>).
+          </div>
+          <input
+            type="password"
+            className="input"
+            value={loginPw}
+            onChange={(e) => setLoginPw(e.target.value)}
+            placeholder="Admin Password"
+            autoFocus
+            required
+          />
+          {loginErr && <div style={{ color: '#fca5a5', fontSize: 12 }}>{loginErr}</div>}
+          <button type="submit" className="btn btn-primary" style={{ width: '100%' }}>
+            Sign In
+          </button>
+        </form>
+      </div>
+    );
+  }
+
+  return (
               <button
                 key={t.id}
                 className={`btn btn-xs ${view === t.id ? 'btn-primary' : ''}`}
@@ -202,6 +305,11 @@ export default function App() {
           <button className="btn btn-xs" onClick={() => setMcpOpen(true)}>
             <Plug size={12} /> MCP Info
           </button>
+          {authState.required && (
+            <button className="btn btn-xs" onClick={handleLogout} title="Lock Studio Admin">
+              <LogOut size={12} />
+            </button>
+          )}
         </div>
       </header>
 
@@ -286,6 +394,8 @@ export default function App() {
           onRefresh={refreshAll}
         />
       )}
+
+      {view === 'aiops' && <V3AiOps />}
 
       {view === 'templates' && (
         <V3TemplateEditor

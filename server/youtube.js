@@ -145,6 +145,87 @@ export function createYouTubeManager(dataDir) {
     return { connected: false };
   }
 
+  async function listPlaylists(fallbackOrigin = '') {
+    const accessToken = await getValidAccessToken(fallbackOrigin);
+    const resp = await fetch(
+      'https://www.googleapis.com/youtube/v3/playlists?part=snippet,contentDetails&mine=true&maxResults=50',
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    const json = await resp.json();
+    if (!resp.ok) throw new Error(json.error?.message || 'Failed to fetch playlists');
+    return (json.items || []).map((p) => ({
+      id: p.id,
+      title: p.snippet?.title || '',
+      itemCount: p.contentDetails?.itemCount || 0,
+    }));
+  }
+
+  async function getChannelStats(fallbackOrigin = '') {
+    const accessToken = await getValidAccessToken(fallbackOrigin);
+    const resp = await fetch(
+      'https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics&mine=true',
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    const json = await resp.json();
+    const item = json.items?.[0];
+    if (!item) return null;
+    return {
+      id: item.id,
+      title: item.snippet?.title || '',
+      customUrl: item.snippet?.customUrl || '',
+      subscribers: Number(item.statistics?.subscriberCount || 0),
+      views: Number(item.statistics?.viewCount || 0),
+      videos: Number(item.statistics?.videoCount || 0),
+    };
+  }
+
+  async function addVideoToPlaylist(accessToken, playlistId, videoId) {
+    if (!playlistId || !videoId) return false;
+    try {
+      const resp = await fetch('https://www.googleapis.com/youtube/v3/playlistItems?part=snippet', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          snippet: {
+            playlistId,
+            resourceId: { kind: 'youtube#video', videoId },
+          },
+        }),
+      });
+      return resp.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async function postFirstComment(accessToken, videoId, text) {
+    const clean = String(text || '').trim();
+    if (!clean || !videoId) return false;
+    try {
+      const resp = await fetch('https://www.googleapis.com/youtube/v3/commentThreads?part=snippet', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          snippet: {
+            videoId,
+            topLevelComment: {
+              snippet: { textOriginal: clean },
+            },
+          },
+        }),
+      });
+      return resp.ok;
+    } catch {
+      return false;
+    }
+  }
+
   async function uploadEpisode({
     videoPath,
     thumbnailPath,
@@ -155,6 +236,8 @@ export function createYouTubeManager(dataDir) {
     visibility = 'unlisted',
     categoryId = '22',
     publishAt = '',
+    playlistId = '',
+    firstComment = '',
     fallbackOrigin = '',
     onProgress = () => {},
   }) {
@@ -292,6 +375,18 @@ export function createYouTubeManager(dataDir) {
       }
     }
 
+    let playlistAdded = false;
+    if (playlistId) {
+      onProgress(94, 'Adding video to selected YouTube Playlist...');
+      playlistAdded = await addVideoToPlaylist(accessToken, playlistId, videoId);
+    }
+
+    let commentPosted = false;
+    if (firstComment && String(firstComment).trim()) {
+      onProgress(97, 'Posting blessing/credit first comment...');
+      commentPosted = await postFirstComment(accessToken, videoId, firstComment);
+    }
+
     onProgress(100, 'Uploaded to YouTube!');
     return {
       videoId,
@@ -299,9 +394,11 @@ export function createYouTubeManager(dataDir) {
       studioUrl: `https://studio.youtube.com/video/${videoId}/edit`,
       thumbnailSet,
       captionUploaded,
+      playlistAdded,
+      commentPosted,
       visibility: statusObj.privacyStatus,
     };
   }
 
-  return { getStatus, getAuthUrl, exchangeCode, disconnect, uploadEpisode };
+  return { getStatus, getAuthUrl, exchangeCode, disconnect, listPlaylists, getChannelStats, uploadEpisode };
 }

@@ -1110,6 +1110,112 @@ export function createEpisodeManager(dataDir) {
     return false;
   }
 
+  // Scene Variety / Duplicate Guard: warns if place or (colour + time_of_day) repeats a recent episode
+  function checkSceneVariety(spec = null, excludeId = '') {
+    if (!spec || typeof spec !== 'object') return { ok: true, warnings: [] };
+    const place = String(spec.place || '').trim().toLowerCase();
+    const tod = String(spec.time_of_day || '').trim().toLowerCase();
+    const col = String(spec.colour || '').trim().toLowerCase();
+    const recent = [...state.episodes]
+      .filter((e) => e.id !== excludeId && !e.skipped && e.scene_spec?.place)
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+      .slice(0, 12);
+
+    const warnings = [];
+    for (const ep of recent) {
+      const epPlace = String(ep.scene_spec.place || '').trim().toLowerCase();
+      const epTod = String(ep.scene_spec.time_of_day || '').trim().toLowerCase();
+      const epCol = String(ep.scene_spec.colour || '').trim().toLowerCase();
+      if (place && epPlace && (place === epPlace || (place.length >= 6 && epPlace.includes(place)))) {
+        warnings.push(`Duplicate place "${spec.place}" matches ${ep.id} (${ep.burmeseTitle})`);
+      } else if (tod && col && tod === epTod && col === epCol) {
+        warnings.push(`Same time_of_day+colour (${spec.time_of_day}/${spec.colour}) matches ${ep.id} (${ep.burmeseTitle})`);
+      }
+    }
+    return { ok: warnings.length === 0, warnings };
+  }
+
+  // AI Ops & Worker Health aggregation across all episodes
+  function getAiOpsStats() {
+    const todayPrefix = new Date().toISOString().slice(0, 10);
+    const workers = new Map();
+    const ensureWorker = (name) => {
+      if (!name || name === 'system' || name === 'studio') return null;
+      if (!workers.has(name)) {
+        workers.set(name, {
+          account: name,
+          today_uploads: 0,
+          today_claims: 0,
+          total_produced: 0,
+          approved_count: 0,
+          redo_count: 0,
+          active_claim: null,
+          last_active: null,
+        });
+      }
+      return workers.get(name);
+    };
+
+    // Seed known worker labels so dashboard always displays them cleanly
+    for (const label of ['prod-acc-01', 'prod-acc-02', 'prod-acc-03', 'master-brain']) {
+      ensureWorker(label);
+    }
+
+    const timeline = [];
+    for (const ep of state.episodes) {
+      if (ep.produced_by) {
+        const w = ensureWorker(ep.produced_by);
+        if (w) {
+          w.total_produced += 1;
+          if (ep.production_status === 'approved' || ep.approved) w.approved_count += 1;
+        }
+      }
+      if (ep.production_status === 'claimed' && ep.claimed_by) {
+        const w = ensureWorker(ep.claimed_by);
+        if (w) {
+          w.active_claim = {
+            episode_id: ep.id,
+            title: ep.burmeseTitle,
+            claimed_at: ep.claimed_at,
+            heartbeat_at: ep.heartbeat_at,
+          };
+        }
+      }
+      for (const log of ep.production_logs || []) {
+        const ts = log.at || log.ts || '';
+        const isToday = ts.startsWith(todayPrefix);
+        timeline.push({
+          ts,
+          episode_id: ep.id,
+          title: ep.burmeseTitle,
+          actor: log.actor || 'system',
+          action: log.action || `${log.from || ''}→${log.to || ''}`,
+          from: log.from || '',
+          to: log.to || '',
+          note: log.reason || log.note || '',
+        });
+        const w = ensureWorker(log.actor);
+        if (w) {
+          if (!w.last_active || ts > w.last_active) w.last_active = ts;
+          if (isToday && (log.action === 'claimed' || log.to === 'claimed')) w.today_claims += 1;
+          if (isToday && log.to === 'uploaded') w.today_uploads += 1;
+        }
+        if ((log.action === 'revision_requested' || log.action === 'redo_requested' || log.to === 'redo->pending') && ep.produced_by) {
+          const ownerW = ensureWorker(ep.produced_by);
+          if (ownerW) ownerW.redo_count += 1;
+        }
+      }
+    }
+
+    timeline.sort((a, b) => (b.ts || '').localeCompare(a.ts || ''));
+    return {
+      generated_at: new Date().toISOString(),
+      standard_version: prodStandard?.version || 'v6',
+      workers: [...workers.values()],
+      timeline: timeline.slice(0, 40),
+    };
+  }
+
   return {
     list,
     listReadOnly,
@@ -1129,5 +1235,7 @@ export function createEpisodeManager(dataDir) {
     approveEpisode,
     getProductionStandard,
     updateProductionStandard,
+    checkSceneVariety,
+    getAiOpsStats,
   };
 }

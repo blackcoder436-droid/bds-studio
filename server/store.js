@@ -6,17 +6,23 @@ export function createDiskStore(filePath, defaultValue) {
   fs.mkdirSync(dir, { recursive: true });
 
   function read() {
-    try {
-      if (fs.existsSync(filePath)) {
-        return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-      }
-    } catch {}
+    for (const candidate of [filePath, `${filePath}.bak`]) {
+      try {
+        if (fs.existsSync(candidate)) {
+          return JSON.parse(fs.readFileSync(candidate, 'utf8'));
+        }
+      } catch {}
+    }
     return structuredClone(defaultValue);
   }
 
   function write(data) {
-    const tmp = `${filePath}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+    const json = JSON.stringify(data, null, 2);
+    const tmp = `${filePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, json, 'utf8');
+    try {
+      if (fs.existsSync(filePath)) fs.copyFileSync(filePath, `${filePath}.bak`);
+    } catch {}
     fs.renameSync(tmp, filePath);
   }
 

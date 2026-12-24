@@ -95,6 +95,13 @@ export default function V3PublishHub({
   const [tags, setTags] = useState(yt.tags || autoMeta.tags);
   const [visibility, setVisibility] = useState(yt.visibility || 'unlisted');
   const [publishAt, setPublishAt] = useState(yt.publishAt || '');
+  const [playlistId, setPlaylistId] = useState(yt.playlistId || '');
+  const [playlists, setPlaylists] = useState([]);
+  const [channelStats, setChannelStats] = useState(null);
+  const [postCommentEnabled, setPostCommentEnabled] = useState(true);
+  const [firstComment, setFirstComment] = useState(
+    `🙏 ${episode.burmeseTitle || 'တရားတော်'} ကို နာယူကြည်ညို၍ ကိုယ်စိတ်နှစ်ဖြာ ကျန်းမာချမ်းသာကြပါစေ။\n🎙️ ရွတ်ဖတ်ပူဇော်သူ: ${episode.sayadawName || 'မင်းကွန်းတိပိဋကဓရ ဆရာတော်ဘုရားကြီး'}\n📌 ကြာရိပ်ဓမ္မ တရားတော်များ (@KyarYeikDhamma)`
+  );
   const [copiedKey, setCopiedKey] = useState('');
 
   const [ytStatus, setYtStatus] = useState({ configured: false, connected: false, channel: null, redirectUri: '' });
@@ -116,6 +123,10 @@ export default function V3PublishHub({
       const r = await fetch('/api/youtube/status');
       const d = await r.json();
       setYtStatus(d);
+      if (d.connected) {
+        fetch('/api/youtube/playlists').then((x) => x.json()).then((p) => { if (Array.isArray(p.playlists)) setPlaylists(p.playlists); }).catch(() => {});
+        fetch('/api/youtube/stats').then((x) => x.json()).then((s) => { if (s.stats) setChannelStats(s.stats); }).catch(() => {});
+      }
     } catch {}
   };
 
@@ -130,7 +141,7 @@ export default function V3PublishHub({
 
   const saveMetadata = async () => {
     await onUpdateEpisode(episode.id, {
-      youtube: { title, description, tags, visibility, publishAt },
+      youtube: { title, description, tags, visibility, publishAt, playlistId },
     });
   };
 
@@ -177,6 +188,8 @@ export default function V3PublishHub({
           tags,
           visibility,
           publishAt,
+          playlistId,
+          firstComment: postCommentEnabled ? firstComment : '',
         }),
       });
       const d = await r.json();
@@ -303,9 +316,18 @@ export default function V3PublishHub({
             </div>
 
             {ytStatus.connected ? (
-              <div style={{ fontSize: 12.5, color: '#4ade80' }}>
-                ✅ Connected: <strong>{ytStatus.channel?.title || 'ကြာရိပ်ဓမ္မ တရားတော်များ'}</strong>{' '}
-                {ytStatus.channel?.customUrl && <span style={{ color: 'var(--muted)' }}>({ytStatus.channel.customUrl})</span>}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div style={{ fontSize: 12.5, color: '#4ade80' }}>
+                  ✅ Connected: <strong>{ytStatus.channel?.title || 'ကြာရိပ်ဓမ္မ တရားတော်များ'}</strong>{' '}
+                  {ytStatus.channel?.customUrl && <span style={{ color: 'var(--muted)' }}>({ytStatus.channel.customUrl})</span>}
+                </div>
+                {channelStats && (
+                  <div className="row" style={{ gap: 10, fontSize: 11.5, color: 'var(--muted)', flexWrap: 'wrap' }}>
+                    <span className="pill ok">Subscribers: {channelStats.subscribers.toLocaleString()} / 1,000</span>
+                    <span className="pill">Total Views: {channelStats.views.toLocaleString()}</span>
+                    <span className="pill">Videos: {channelStats.videos}</span>
+                  </div>
+                )}
               </div>
             ) : ytStatus.configured ? (
               <div style={{ fontSize: 12, color: 'var(--muted)' }}>
@@ -388,6 +410,42 @@ export default function V3PublishHub({
                 />
               </div>
             </div>
+
+            {/* Playlist Auto-Assign + Auto First Comment */}
+            {ytStatus.connected && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: 10, background: 'var(--panel-2)', borderRadius: 8, border: '1px solid var(--border)' }}>
+                <div>
+                  <label className="label">Auto-Assign Playlist (Optional — {playlists.length} playlists)</label>
+                  <select className="select" value={playlistId} onChange={(e) => setPlaylistId(e.target.value)}>
+                    <option value="">— No Playlist —</option>
+                    {playlists.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.title} ({p.itemCount} videos)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="row" style={{ cursor: 'pointer', fontSize: 12, marginBottom: postCommentEnabled ? 6 : 0 }}>
+                    <input
+                      type="checkbox"
+                      checked={postCommentEnabled}
+                      onChange={(e) => setPostCommentEnabled(e.target.checked)}
+                    />
+                    Auto-Post First Comment (ဆုတောင်းစာ + Credit)
+                  </label>
+                  {postCommentEnabled && (
+                    <textarea
+                      className="textarea"
+                      rows={3}
+                      value={firstComment}
+                      onChange={(e) => setFirstComment(e.target.value)}
+                      style={{ fontSize: 11.5 }}
+                    />
+                  )}
+                </div>
+              </div>
+            )}
 
             <button
               className="btn btn-primary"

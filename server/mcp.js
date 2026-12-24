@@ -450,6 +450,52 @@ const MCP_TOOLS = [
       required: ['episode_id'],
     },
   },
+  {
+    name: 'get_animation_qa_sheet',
+    description:
+      'Fast Master Brain QA tool: generates a 3-frame side-by-side contact sheet (0.5s | 5.0s | 9.5s, 1920x360 JPEG) + duration/resolution metadata directly on the server in ~1s without downloading the full 20MB MP4.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        episode_id: { type: 'string', description: 'Episode ID whose attached animation should be inspected.' },
+        include_base64: { type: 'boolean', description: 'Return inline base64 JPEG (default true, ~80KB).' },
+      },
+      required: ['episode_id'],
+    },
+  },
+  {
+    name: 'export_short',
+    description:
+      'Start an async 9:16 vertical YouTube Short export (1080x1920) from an episode animation + MP3 + subtitles. Poll get_job(job_id) for the final MP4.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        episode_id: { type: 'string' },
+        start_sec: { type: 'number', description: 'Start second in MP3 (default 21).' },
+        duration_sec: { type: 'number', description: 'Clip duration 15–59s (default 45).' },
+        crop_align: { type: 'string', enum: ['right', 'center', 'left'], description: 'Horizontal crop focus (default right for Buddha).' },
+        cta_text: { type: 'string', description: 'Optional last-4.5s call-to-action pill text.' },
+      },
+      required: ['episode_id'],
+    },
+  },
+  {
+    name: 'publish_youtube_unlisted',
+    description:
+      'Auto-upload an episode (exported 1080p MP4 + saved 1280x720 Thumbnail + MY SRT Captions + optional Playlist + First Comment) to the connected YouTube channel strictly as UNLISTED so the user can check Copyright before switching Public. Returns job_id for get_job polling.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        episode_id: { type: 'string' },
+        title: { type: 'string', description: 'Optional override YouTube title.' },
+        description: { type: 'string', description: 'Optional override YouTube description.' },
+        tags: { type: 'string', description: 'Optional comma-separated tags.' },
+        playlist_id: { type: 'string', description: 'Optional YouTube Playlist ID to auto-assign.' },
+        first_comment: { type: 'string', description: 'Optional blessing/credit first comment to post automatically.' },
+      },
+      required: ['episode_id'],
+    },
+  },
 ];
 
 function timingSafeMatch(a, b) {
@@ -595,7 +641,10 @@ export function attachMcpEndpoint(app, deps) {
     libraryMeta,
     persistLibrary,
     projectManager,
+    templateManager,
     episodeManager,
+    youtubeManager,
+    generateAnimationQaSheet,
     probeDuration,
     probeVideoInfo,
     runFfmpeg,
@@ -1552,6 +1601,7 @@ export function attachMcpEndpoint(app, deps) {
       }
 
       case 'create_episode': {
+        const variety = episodeManager.checkSceneVariety(args.scene_spec || null);
         const ep = episodeManager.create({
           slotTime: args.slot_time || '06:00',
           scheduleDate: args.schedule_date,
@@ -1564,7 +1614,13 @@ export function attachMcpEndpoint(app, deps) {
           production_status: args.production_status,
           scene_spec: args.scene_spec || null,
         });
-        return { episode_id: ep.id, production_status: ep.production_status, scene_spec: ep.scene_spec, episode: ep };
+        return {
+          episode_id: ep.id,
+          production_status: ep.production_status,
+          scene_spec: ep.scene_spec,
+          scene_similarity_warnings: variety.warnings,
+          episode: ep,
+        };
       }
 
       case 'update_episode': {
@@ -1674,6 +1730,92 @@ export function attachMcpEndpoint(app, deps) {
           scene_spec: updated.scene_spec || null,
           subtitles_count: updated.subtitles?.segments?.length || 0,
           episode: updated,
+        };
+      }
+
+      case 'get_animation_qa_sheet': {
+        const ep = episodeManager.get(args.episode_id);
+        if (!ep) throw new Error(`Episode not found: ${args.episode_id}`);
+        const file = ep.animation?.file || ep.animation_id;
+        if (!file) throw new Error(`Episode ${args.episode_id} has no animation attached yet.`);
+        const mediaPath = path.join(UPLOADS_DIR, path.basename(file));
+        const sheet = await generateAnimationQaSheet(mediaPath, ep.id);
+        const includeB64 = args.include_base64 !== false;
+        return {
+          ok: true,
+          episode_id: ep.id,
+          animation_id: file,
+          produced_by: ep.produced_by || null,
+          standard_version_at_claim: ep.standard_version_at_claim || null,
+          scene_spec: ep.scene_spec || null,
+          qa_sheet_url: `${baseUrl}${sheet.qa_sheet_url}`,
+          sample_times_sec: sheet.sample_times_sec,
+          duration_sec: sheet.duration_sec,
+          width: sheet.width,
+          height: sheet.height,
+          aspect_ratio: sheet.aspect_ratio,
+          qa_sheet_bytes: sheet.qa_sheet_bytes,
+          ...(includeB64 ? { qa_sheet_mime: sheet.qa_sheet_mime, qa_sheet_base64: sheet.qa_sheet_base64 } : {}),
+        };
+      }
+
+      case 'export_short': {
+        const ep = episodeManager.get(args.episode_id);
+        if (!ep) throw new Error(`Episode not found: ${args.episode_id}`);
+        const animFile = ep.animation?.file || ep.animation_id;
+        const audioFile = ep.audio?.file;
+        if (!animFile || !audioFile) throw new Error('Episode must have both animation and audio attached.');
+        const resp = await fetch(`http://127.0.0.1:${process.env.PORT || 3456}/api/v3/export-short`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(getMcpToken() ? { Authorization: `Bearer ${getMcpToken()}` } : {}),
+          },
+          body: JSON.stringify({
+            audioFile,
+            mediaFile: animFile,
+            subtitles: ep.subtitles?.segments || [],
+            templateId: ep.templateId || '',
+            subtitleStyle: ep.subtitles?.style || null,
+            startSec: Number(args.start_sec ?? 21),
+            durationSec: Number(args.duration_sec ?? 45),
+            cropAlign: args.crop_align || 'right',
+            ctaText: args.cta_text || 'တရားတော်အပြည့်အစုံ ကြည့်ရန် ⬇',
+            titleSlug: ep.englishSubtitle || ep.id,
+          }),
+        });
+        const d = await resp.json();
+        if (!resp.ok) throw new Error(d.error || 'export_short failed');
+        return { ok: true, job_id: d.jobId, status: 'queued', note: 'Poll get_job(job_id) for final 9:16 MP4.' };
+      }
+
+      case 'publish_youtube_unlisted': {
+        if (!youtubeManager) throw new Error('YouTube manager unavailable');
+        const ep = episodeManager.get(args.episode_id);
+        if (!ep) throw new Error(`Episode not found: ${args.episode_id}`);
+        const resp = await fetch(`http://127.0.0.1:${process.env.PORT || 3456}/api/youtube/upload`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(getMcpToken() ? { Authorization: `Bearer ${getMcpToken()}` } : {}),
+          },
+          body: JSON.stringify({
+            episodeId: ep.id,
+            title: args.title || ep.youtube?.title || `${ep.burmeseTitle} | ${ep.englishSubtitle || 'DHAMMA'}`,
+            description: args.description || ep.youtube?.description || '',
+            tags: args.tags || ep.youtube?.tags || '',
+            visibility: 'unlisted',
+            playlistId: args.playlist_id || ep.youtube?.playlistId || '',
+            firstComment: args.first_comment || '',
+          }),
+        });
+        const d = await resp.json();
+        if (!resp.ok) throw new Error(d.error || 'YouTube upload start failed');
+        return {
+          ok: true,
+          job_id: d.jobId,
+          visibility: 'unlisted',
+          note: 'Poll get_job(job_id) for YouTube Studio URL & copyright check.',
         };
       }
 
