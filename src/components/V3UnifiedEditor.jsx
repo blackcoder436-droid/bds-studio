@@ -70,11 +70,11 @@ export default function V3UnifiedEditor({
   const [importingUrl, setImportingUrl] = useState(false);
   const [urlImportMsg, setUrlImportMsg] = useState('');
   const [verifyingAudio, setVerifyingAudio] = useState(false);
-  const [audioVerifyResult, setAudioVerifyResult] = useState(audio.verify || null);
+  const [audioVerifyResult, setAudioVerifyResult] = useState(episode?.audio?.verify || null);
 
   useEffect(() => {
-    setAudioVerifyResult(audio.verify || null);
-  }, [episode.id, audio.file]);
+    setAudioVerifyResult(episode?.audio?.verify || null);
+  }, [episode.id, episode?.audio?.file]);
 
   const handleVerifyAudio = async () => {
     if (!audio.file) return;
