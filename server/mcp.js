@@ -496,6 +496,21 @@ const MCP_TOOLS = [
       required: ['episode_id'],
     },
   },
+  {
+    name: 'import_audio_from_url',
+    description:
+      'Download a Dhamma MP3 directly from an online URL (e.g. dhammadownload.com) into Studio Audio Library, optionally attach it to an episode_id, and auto-backup to 5TB Google Drive Audio_Library/.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'Direct http/https MP3 URL.' },
+        name: { type: 'string', description: 'Optional human-readable title/filename.' },
+        episode_id: { type: 'string', description: 'Optional episode_id to attach this MP3 to immediately.' },
+        backup_to_drive: { type: 'boolean', description: 'Backup to 5TB Google Drive Audio_Library (default true).' },
+      },
+      required: ['url'],
+    },
+  },
 ];
 
 function timingSafeMatch(a, b) {
@@ -1817,6 +1832,25 @@ export function attachMcpEndpoint(app, deps) {
           visibility: 'unlisted',
           note: 'Poll get_job(job_id) for YouTube Studio URL & copyright check.',
         };
+      }
+
+      case 'import_audio_from_url': {
+        const resp = await fetch(`http://127.0.0.1:${process.env.PORT || 3456}/api/import/audio-url`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(getMcpToken() ? { Authorization: `Bearer ${getMcpToken()}` } : {}),
+          },
+          body: JSON.stringify({
+            url: args.url,
+            name: args.name || '',
+            episodeId: args.episode_id || '',
+            backupToDrive: args.backup_to_drive !== false,
+          }),
+        });
+        const d = await resp.json();
+        if (!resp.ok) throw new Error(d.error || 'import_audio_from_url failed');
+        return d;
       }
 
       default:

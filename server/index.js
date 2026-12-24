@@ -684,6 +684,7 @@ app.post('/api/gdrive/archive-episode', (req, res) => {
 
   const videoPath = resolvePublicRel(ep.export?.videoUrl || '');
   const animationPath = resolvePublicRel(ep.animation?.url || '');
+  const audioPath = resolvePublicRel(ep.audio?.url || '');
   const thumbnailPath = resolvePublicRel(ep.thumbnail?.url || '');
   const mySrtPath = resolvePublicRel(ep.export?.mySrtUrl || '');
   const enSrtPath = resolvePublicRel(ep.export?.enSrtUrl || '');
@@ -713,6 +714,7 @@ app.post('/api/gdrive/archive-episode', (req, res) => {
         episode: ep,
         videoPath,
         animationPath,
+        audioPath,
         thumbnailPath,
         mySrtPath,
         enSrtPath,
@@ -880,15 +882,42 @@ app.post('/api/youtube/upload', (req, res) => {
           description,
           tags,
           visibility: result.visibility,
+          playlistId: playlistId || ep.youtube?.playlistId || '',
           status: 'uploaded',
           videoId: result.videoId,
           videoUrl: result.videoUrl,
           studioUrl: result.studioUrl,
           thumbnailSet: result.thumbnailSet,
           captionUploaded: result.captionUploaded,
+          playlistAdded: result.playlistAdded,
+          commentPosted: result.commentPosted,
           uploadedAt: Date.now(),
         },
       });
+
+      // Auto-Archive to 5TB Google Drive right after YouTube upload (non-fatal)
+      try {
+        const ytSt = youtubeManager.getStatus(origin);
+        if (ytSt.driveConnected) {
+          const freshEp = episodeManager.get(ep.id);
+          const animPath = resolvePublicRel(freshEp?.animation?.url || '');
+          const audioPath = resolvePublicRel(freshEp?.audio?.url || '');
+          const enSrtPath = resolvePublicRel(freshEp?.export?.enSrtUrl || '');
+          const archive = await gdriveManager.archiveEpisode({
+            episode: freshEp,
+            videoPath,
+            animationPath: animPath,
+            audioPath,
+            thumbnailPath,
+            mySrtPath: srtPath,
+            enSrtPath,
+            fallbackOrigin: origin,
+          });
+          episodeManager.update(ep.id, { archive });
+          jobState.outputs = { ...jobState.outputs, driveArchived: true, driveFolderUrl: archive.rootFolderUrl };
+          persistJobs();
+        }
+      } catch {}
     } catch (err) {
       jobState.status = 'error';
       jobState.error = err.message || String(err);
@@ -1539,6 +1568,104 @@ app.post('/api/v3/export-short', async (req, res) => {
       persistJobs();
     }
   })();
+});
+
+// Direct MP3 URL Import (e.g. dhammadownload.com) -> Studio Library + optional Episode attach + 5TB Drive Audio_Library backup
+app.post('/api/import/audio-url', async (req, res) => {
+  try {
+    const rawUrl = String(req.body?.url || '').trim();
+    const customName = String(req.body?.name || '').trim();
+    const episodeId = String(req.body?.episodeId || '').trim();
+    const backupToDrive = req.body?.backupToDrive !== false;
+
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return res.status(400).json({ error: 'Valid http/https MP3 URL required.' });
+    }
+    if (!['http:', 'https:'].includes(parsed.protocol)) {
+      return res.status(400).json({ error: 'Only http/https URLs are allowed.' });
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      host.startsWith('169.254.')
+    ) {
+      return res.status(400).json({ error: 'Local/private network URLs are blocked.' });
+    }
+
+    const resp = await fetch(rawUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36',
+      },
+      redirect: 'follow',
+    });
+    if (!resp.ok) {
+      return res.status(400).json({ error: `Failed to download URL (HTTP ${resp.status})` });
+    }
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (buf.length < 4096) {
+      return res.status(400).json({ error: 'Downloaded file is too small to be valid MP3 audio.' });
+    }
+
+    const urlBase = decodeURIComponent(path.basename(parsed.pathname || 'dhamma.mp3')).replace(/[^a-zA-Z0-9._-\u1000-\u109F]/g, '_');
+    const filename = `audio-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.mp3`;
+    const fullPath = path.join(UPLOADS_DIR, filename);
+    fs.writeFileSync(fullPath, buf);
+
+    const duration = Number(((await probeDuration(fullPath)) || 0).toFixed(2));
+    const displayName = customName || urlBase || filename;
+    libraryMeta[filename] = {
+      originalName: displayName,
+      sourceUrl: rawUrl,
+      mediaType: 'audio',
+      uploadedAt: Date.now(),
+    };
+    persistLibrary();
+
+    let episode = null;
+    if (episodeId) {
+      episode = episodeManager.update(episodeId, {
+        audio: {
+          status: 'ready',
+          file: filename,
+          url: `/uploads/${filename}`,
+          duration,
+        },
+      });
+    }
+
+    let driveBackup = null;
+    const origin = `${req.protocol}://${req.get('host')}`;
+    if (backupToDrive && youtubeManager.getStatus(origin).driveConnected) {
+      try {
+        driveBackup = await gdriveManager.archiveAudioToLibrary({
+          filePath: fullPath,
+          displayName,
+          fallbackOrigin: origin,
+        });
+      } catch {}
+    }
+
+    res.json({
+      ok: true,
+      audio_id: filename,
+      filename,
+      url: `/uploads/${filename}`,
+      name: displayName,
+      duration,
+      bytes: buf.length,
+      driveBackup,
+      episode,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
 });
 
 app.get('/api/config', (_, res) => {

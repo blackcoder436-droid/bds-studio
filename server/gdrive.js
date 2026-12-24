@@ -54,6 +54,7 @@ export function createGoogleDriveManager(dataDir, youtubeManager) {
     const cached = folderStore.read();
     const rootId = cached.rootId || (await findOrCreateFolder(accessToken, ROOT_FOLDER_NAME));
     const episodeFolders = { ...(cached.episodeFolders || {}) };
+    const audioLibraryFolderId = cached.audioLibraryFolderId || '';
 
     const titleMm = String(episode.burmeseTitle || 'တရားတော်').replace(/[\\/:*?"<>|]/g, '').trim();
     const titleEn = String(episode.englishSubtitle || '').replace(/[\\/:*?"<>|]/g, '').trim();
@@ -63,9 +64,9 @@ export function createGoogleDriveManager(dataDir, youtubeManager) {
 
     if (!episodeFolders[episode.id]) {
       episodeFolders[episode.id] = await findOrCreateFolder(accessToken, folderName, rootId);
-      folderStore.write({ rootId, episodeFolders });
+      folderStore.write({ rootId, episodeFolders, audioLibraryFolderId });
     } else if (!cached.rootId) {
-      folderStore.write({ rootId, episodeFolders });
+      folderStore.write({ rootId, episodeFolders, audioLibraryFolderId });
     }
 
     return {
@@ -73,6 +74,28 @@ export function createGoogleDriveManager(dataDir, youtubeManager) {
       episodeFolderId: episodeFolders[episode.id],
       episodeFolderName: folderName,
     };
+  }
+
+  async function ensureAudioLibraryFolder(accessToken) {
+    const cached = folderStore.read();
+    const rootId = cached.rootId || (await findOrCreateFolder(accessToken, ROOT_FOLDER_NAME));
+    if (cached.audioLibraryFolderId) return cached.audioLibraryFolderId;
+    const audioLibraryFolderId = await findOrCreateFolder(accessToken, 'Audio_Library', rootId);
+    folderStore.write({
+      rootId,
+      episodeFolders: cached.episodeFolders || {},
+      audioLibraryFolderId,
+    });
+    return audioLibraryFolderId;
+  }
+
+  async function archiveAudioToLibrary({ filePath, displayName = '', fallbackOrigin = '' }) {
+    if (!filePath || !fs.existsSync(filePath)) throw new Error('Audio file not found');
+    const accessToken = await youtubeManager.getValidAccessToken(fallbackOrigin);
+    const folderId = await ensureAudioLibraryFolder(accessToken);
+    const cleanName = String(displayName || path.basename(filePath)).replace(/[\\/:*?"<>|]/g, '_').trim();
+    const finalName = /\.mp3$/i.test(cleanName) ? cleanName : `${cleanName}.mp3`;
+    return uploadFileResumable(accessToken, filePath, finalName, 'audio/mpeg', folderId);
   }
 
   async function uploadFileResumable(accessToken, filePath, targetName, mimeType, parentId) {
@@ -127,6 +150,7 @@ export function createGoogleDriveManager(dataDir, youtubeManager) {
     episode,
     videoPath = '',
     animationPath = '',
+    audioPath = '',
     thumbnailPath = '',
     mySrtPath = '',
     enSrtPath = '',
@@ -146,6 +170,7 @@ export function createGoogleDriveManager(dataDir, youtubeManager) {
       rootFolderUrl: `https://drive.google.com/drive/folders/${episodeFolderId}`,
       video: sameFolder ? (prev.video || null) : null,
       animation: sameFolder ? (prev.animation || null) : null,
+      audio: sameFolder ? (prev.audio || null) : null,
       thumbnail: sameFolder ? (prev.thumbnail || null) : null,
       mySrt: sameFolder ? (prev.mySrt || null) : null,
       enSrt: sameFolder ? (prev.enSrt || null) : null,
@@ -163,8 +188,16 @@ export function createGoogleDriveManager(dataDir, youtubeManager) {
     if (animationPath && fs.existsSync(animationPath)) {
       const aName = `clean_animation_${path.basename(animationPath)}`;
       if (result.animation?.name !== aName) {
-        onProgress(65, 'Uploading Clean Animation Loop...');
+        onProgress(60, 'Uploading Clean Animation Loop...');
         result.animation = await uploadFileResumable(accessToken, animationPath, aName, 'video/mp4', episodeFolderId);
+      }
+    }
+
+    if (audioPath && fs.existsSync(audioPath)) {
+      const auName = `audio_${path.basename(audioPath)}`;
+      if (result.audio?.name !== auName) {
+        onProgress(72, 'Uploading Dhamma MP3 Audio...');
+        result.audio = await uploadFileResumable(accessToken, audioPath, auName, 'audio/mpeg', episodeFolderId);
       }
     }
 
@@ -197,5 +230,5 @@ export function createGoogleDriveManager(dataDir, youtubeManager) {
     return result;
   }
 
-  return { archiveEpisode };
+  return { archiveEpisode, archiveAudioToLibrary };
 }

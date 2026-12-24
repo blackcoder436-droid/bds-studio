@@ -65,6 +65,41 @@ export default function V3UnifiedEditor({
   const [shortCta, setShortCta] = useState('တရားတော်အပြည့်အစုံ ကြည့်ရန် ⬇');
   const [shortJob, setShortJob] = useState(null);
   const [exportingShort, setExportingShort] = useState(false);
+  const [urlImportOpen, setUrlImportOpen] = useState(false);
+  const [mp3UrlInput, setMp3UrlInput] = useState('');
+  const [importingUrl, setImportingUrl] = useState(false);
+  const [urlImportMsg, setUrlImportMsg] = useState('');
+
+  const handleImportMp3Url = async () => {
+    const u = mp3UrlInput.trim();
+    if (!u) return;
+    setImportingUrl(true);
+    setUrlImportMsg('');
+    try {
+      const resp = await fetch('/api/import/audio-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: u,
+          name: `${episode.burmeseTitle || 'dhamma'}.mp3`,
+          episodeId: episode.id,
+          backupToDrive: true,
+        }),
+      });
+      const d = await resp.json();
+      if (!resp.ok) {
+        setUrlImportMsg(`Error: ${d.error || 'Import failed'}`);
+        return;
+      }
+      setMp3UrlInput('');
+      setUrlImportMsg(`✅ Imported (${d.duration}s)${d.driveBackup ? ' + Backed up to 5TB Drive!' : ''}`);
+      if (onRefresh) await onRefresh();
+    } catch (err) {
+      setUrlImportMsg(`Error: ${err.message || String(err)}`);
+    } finally {
+      setImportingUrl(false);
+    }
+  };
 
   function fmtLongDur(sec) {
     const s = Math.max(0, Math.round(Number(sec) || 0));
@@ -633,7 +668,35 @@ export default function V3UnifiedEditor({
                 <Upload size={12} /> MP3
                 <input type="file" accept="audio/*" hidden onChange={(e) => e.target.files?.[0] && handleUploadMp3(e.target.files[0])} />
               </label>
+              <button
+                className={`btn btn-xs ${urlImportOpen ? 'btn-primary' : ''}`}
+                onClick={() => setUrlImportOpen((v) => !v)}
+                title="Import MP3 directly from dhammadownload.com or any URL"
+              >
+                URL
+              </button>
             </div>
+            {urlImportOpen && (
+              <div style={{ marginTop: 8, padding: 8, background: 'var(--panel-2)', borderRadius: 6, border: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div className="row" style={{ gap: 6 }}>
+                  <input
+                    className="input"
+                    style={{ fontSize: 11.5 }}
+                    value={mp3UrlInput}
+                    onChange={(e) => setMp3UrlInput(e.target.value)}
+                    placeholder="https://www.dhammadownload.com/.../*.mp3"
+                  />
+                  <button className="btn btn-primary btn-xs" disabled={importingUrl || !mp3UrlInput.trim()} onClick={handleImportMp3Url}>
+                    {importingUrl ? '...' : 'Fetch'}
+                  </button>
+                </div>
+                {urlImportMsg && (
+                  <div style={{ fontSize: 11, color: urlImportMsg.startsWith('Error') ? '#fca5a5' : '#4ade80' }}>
+                    {urlImportMsg}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Duration Match Pill */}
