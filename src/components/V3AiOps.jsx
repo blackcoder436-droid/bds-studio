@@ -83,7 +83,7 @@ export default function V3AiOps() {
               <HardDrive size={15} color="#f5c26b" /> VPS Studio Storage: {disk.total_mb ?? 0} MB
             </strong>
             <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 3 }}>
-              Uploads: {disk.uploads_mb ?? 0} MB ({disk.uploads_files ?? 0}) • Outputs: {disk.outputs_mb ?? 0} MB ({disk.outputs_files ?? 0}) • Data: {disk.data_mb ?? 0} MB
+              Uploads: {disk.uploads_mb ?? 0} MB ({disk.uploads_files ?? 0}) • Outputs: {disk.outputs_mb ?? 0} MB ({disk.outputs_files ?? 0}) • 5TB Drive Backed Up: <strong style={{ color: '#4ade80' }}>{data?.archived_episodes ?? 0} ep</strong>
             </div>
             {cleanMsg && <div style={{ fontSize: 11.5, color: '#4ade80', marginTop: 3 }}>✅ {cleanMsg}</div>}
           </div>

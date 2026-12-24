@@ -6,6 +6,7 @@ const SCOPES = [
   'https://www.googleapis.com/auth/youtube.upload',
   'https://www.googleapis.com/auth/youtube.force-ssl',
   'https://www.googleapis.com/auth/youtube.readonly',
+  'https://www.googleapis.com/auth/drive.file',
 ].join(' ');
 
 export function createYouTubeManager(dataDir) {
@@ -25,10 +26,12 @@ export function createYouTubeManager(dataDir) {
   function getStatus(fallbackOrigin = '') {
     const cfg = getConfig(fallbackOrigin);
     const data = store.read();
+    const scopeStr = String(data.tokens?.scope || '');
     return {
       configured: cfg.configured,
       redirectUri: cfg.redirectUri,
       connected: Boolean(data.tokens?.refresh_token || data.tokens?.access_token),
+      driveConnected: scopeStr.includes('drive.file') || scopeStr.includes('drive'),
       channel: data.channel || null,
     };
   }
@@ -400,5 +403,5 @@ export function createYouTubeManager(dataDir) {
     };
   }
 
-  return { getStatus, getAuthUrl, exchangeCode, disconnect, listPlaylists, getChannelStats, uploadEpisode };
+  return { getStatus, getAuthUrl, exchangeCode, disconnect, getValidAccessToken, listPlaylists, getChannelStats, uploadEpisode };
 }

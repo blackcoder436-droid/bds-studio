@@ -16,6 +16,7 @@ import { createProjectManager } from './projects.js';
 import { createTemplateManager } from './templates.js';
 import { createEpisodeManager } from './episodes.js';
 import { createYouTubeManager } from './youtube.js';
+import { createGoogleDriveManager } from './gdrive.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -471,6 +472,7 @@ app.post('/api/episodes/:id/thumbnail', (req, res) => {
 
 // ===== YOUTUBE AUTO-PUBLISH (OAuth2 + Data API v3) =====
 const youtubeManager = createYouTubeManager(DATA_DIR);
+const gdriveManager = createGoogleDriveManager(DATA_DIR, youtubeManager);
 
 app.get('/api/youtube/status', (req, res) => {
   const origin = `${req.protocol}://${req.get('host')}`;
@@ -596,7 +598,15 @@ function cleanupOldOutputs({ tempMaxHours = 24, exportMaxDays = 7 } = {}) {
     }
   }
 
-  // 2. Clean old non-protected export job folders > exportMaxDays
+  // Strict Archive-Before-Clean: NEVER delete any exported MP4 unless that episode is archived in Google Drive!
+  const archivedVideoPaths = new Set();
+  for (const ep of episodeManager.listReadOnly()) {
+    if (ep.archive?.video?.id && ep.export?.videoUrl?.startsWith('/outputs/')) {
+      archivedVideoPaths.add(path.resolve(OUTPUTS_DIR, ep.export.videoUrl.slice('/outputs/'.length)));
+    }
+  }
+
+  // 2. Clean ONLY old export job folders (> exportMaxDays) whose MP4 is confirmed archived in Google Drive (or non-active temp)
   if (fs.existsSync(OUTPUTS_DIR)) {
     for (const entry of fs.readdirSync(OUTPUTS_DIR, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.name.startsWith('_') || entry.name === 'thumbs') continue;
@@ -605,7 +615,11 @@ function cleanupOldOutputs({ tempMaxHours = 24, exportMaxDays = 7 } = {}) {
         const st = fs.statSync(dir);
         if (now - st.mtimeMs <= exportMaxDays * 86400 * 1000) continue;
         const files = fs.readdirSync(dir).map((f) => path.resolve(dir, f));
-        if (files.some((f) => protectedPaths.has(f))) continue;
+        const hasUnarchivedProtected = files.some((f) => protectedPaths.has(f) && !archivedVideoPaths.has(f));
+        if (hasUnarchivedProtected) continue;
+        // Also never delete any .mp4 folder unless it's explicitly confirmed archived in Google Drive
+        const hasMp4 = files.some((f) => f.toLowerCase().endsWith('.mp4'));
+        if (hasMp4 && !files.some((f) => archivedVideoPaths.has(f))) continue;
         for (const f of files) {
           try {
             freedBytes += fs.statSync(f).size;
@@ -644,11 +658,84 @@ app.post('/api/system/cleanup', (req, res) => {
 });
 
 app.get('/api/ai-ops', (_, res) => {
+  const eps = episodeManager.listReadOnly();
+  const archivedCount = eps.filter((e) => Boolean(e.archive?.video?.id)).length;
   res.json({
     ok: true,
     ...episodeManager.getAiOpsStats(),
+    archived_episodes: archivedCount,
     disk: getDiskUsageStats(),
   });
+});
+
+// ===== GOOGLE DRIVE 5TB ARCHIVE ENDPOINTS =====
+app.post('/api/gdrive/archive-episode', (req, res) => {
+  const episodeId = String(req.body?.episodeId || '').trim();
+  const ep = episodeManager.get(episodeId);
+  if (!ep) return res.status(404).json({ error: 'Episode not found' });
+
+  const resolvePublicRel = (rel) => {
+    if (!rel) return '';
+    const clean = rel.replace(/^\/+/, '');
+    if (clean.startsWith('outputs/')) return path.join(OUTPUTS_DIR, clean.slice('outputs/'.length));
+    if (clean.startsWith('uploads/')) return path.join(UPLOADS_DIR, clean.slice('uploads/'.length));
+    return '';
+  };
+
+  const videoPath = resolvePublicRel(ep.export?.videoUrl || '');
+  const animationPath = resolvePublicRel(ep.animation?.url || '');
+  const thumbnailPath = resolvePublicRel(ep.thumbnail?.url || '');
+  const mySrtPath = resolvePublicRel(ep.export?.mySrtUrl || '');
+  const enSrtPath = resolvePublicRel(ep.export?.enSrtUrl || '');
+
+  if (!videoPath && !animationPath && !thumbnailPath) {
+    return res.status(400).json({ error: 'No exported video, animation, or thumbnail found on server to archive.' });
+  }
+
+  const origin = `${req.protocol}://${req.get('host')}`;
+  const jobId = `gdrive-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const jobState = {
+    id: jobId,
+    status: 'uploading',
+    stage: 'Starting 5TB Google Drive Archive...',
+    progress: 5,
+    outputs: {},
+    meta: { episodeId },
+    error: null,
+  };
+  jobs.set(jobId, jobState);
+  persistJobs();
+  res.json({ jobId });
+
+  (async () => {
+    try {
+      const archive = await gdriveManager.archiveEpisode({
+        episode: ep,
+        videoPath,
+        animationPath,
+        thumbnailPath,
+        mySrtPath,
+        enSrtPath,
+        fallbackOrigin: origin,
+        onProgress: (pct, stage) => {
+          jobState.progress = pct;
+          jobState.stage = stage;
+          persistJobs();
+        },
+      });
+      episodeManager.update(ep.id, { archive });
+      jobState.status = 'done';
+      jobState.progress = 100;
+      jobState.stage = 'Archived to 5TB Google Drive!';
+      jobState.outputs = archive;
+      persistJobs();
+    } catch (err) {
+      jobState.status = 'error';
+      jobState.error = err.message || String(err);
+      jobState.stage = 'Google Drive archive failed';
+      persistJobs();
+    }
+  })();
 });
 
 async function generateAnimationQaSheet(mediaPath, slug = 'anim') {

@@ -1083,6 +1083,7 @@ export function createEpisodeManager(dataDir) {
       thumbnail: patch.thumbnail ? { ...cur.thumbnail, ...patch.thumbnail } : cur.thumbnail,
       export: patch.export ? { ...cur.export, ...patch.export } : cur.export,
       youtube: patch.youtube ? { ...(cur.youtube || {}), ...patch.youtube } : (cur.youtube || {}),
+      archive: patch.archive ? { ...(cur.archive || {}), ...patch.archive } : (cur.archive || null),
     };
 
     if (nextProdStatus !== prevProdStatus || isLinkingAnim) {

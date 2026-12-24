@@ -104,9 +104,42 @@ export default function V3PublishHub({
   );
   const [copiedKey, setCopiedKey] = useState('');
 
-  const [ytStatus, setYtStatus] = useState({ configured: false, connected: false, channel: null, redirectUri: '' });
+  const [ytStatus, setYtStatus] = useState({ configured: false, connected: false, driveConnected: false, channel: null, redirectUri: '' });
   const [uploadJob, setUploadJob] = useState(null);
   const [uploading, setUploading] = useState(false);
+  const [driveJob, setDriveJob] = useState(null);
+  const [archivingDrive, setArchivingDrive] = useState(false);
+
+  const startDriveArchive = async () => {
+    setArchivingDrive(true);
+    setDriveJob({ status: 'uploading', stage: 'Connecting to 5TB Google Drive...', progress: 5 });
+    try {
+      const r = await fetch('/api/gdrive/archive-episode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ episodeId: episode.id }),
+      });
+      const d = await r.json();
+      if (!r.ok) {
+        setDriveJob({ status: 'error', stage: 'Failed', progress: 0, error: d.error || 'Archive failed' });
+        setArchivingDrive(false);
+        return;
+      }
+      const timer = setInterval(async () => {
+        const jr = await fetch(`/api/jobs/${d.jobId}`);
+        const jd = await jr.json();
+        setDriveJob(jd);
+        if (jd.status === 'done' || jd.status === 'error') {
+          clearInterval(timer);
+          setArchivingDrive(false);
+          if (jd.status === 'done' && onRefresh) onRefresh();
+        }
+      }, 1500);
+    } catch (err) {
+      setDriveJob({ status: 'error', stage: 'Error', progress: 0, error: String(err) });
+      setArchivingDrive(false);
+    }
+  };
 
   useEffect(() => {
     const m = buildAutoYouTubeMetadata(episode);
@@ -291,6 +324,55 @@ export default function V3PublishHub({
               <div className="row" style={{ fontSize: 12 }}>
                 {hasSrt ? <CheckCircle2 size={14} color="#4ade80" /> : <AlertTriangle size={14} color="#f59e0b" />}
                 <span>Myanmar Captions (.SRT — {episode.subtitles?.segments?.length || 0} lines)</span>
+              </div>
+
+              {/* 5TB Google Drive Archive Box */}
+              <div style={{ marginTop: 6, paddingTop: 8, borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div className="row" style={{ justifyContent: 'space-between', fontSize: 11.5 }}>
+                  <span style={{ fontWeight: 600, color: 'var(--gold)' }}>5TB Google Drive Backup</span>
+                  {episode.archive?.video?.id ? (
+                    <span className="pill ok" style={{ fontSize: 10.5 }}>Archived ✓</span>
+                  ) : (
+                    <span className="pill" style={{ fontSize: 10.5 }}>Not Backed Up</span>
+                  )}
+                </div>
+                {ytStatus.connected && !ytStatus.driveConnected && (
+                  <div style={{ fontSize: 11, color: '#fcd34d' }}>
+                    Google Drive API ဖွင့်ပြီး ညာဘက်မှာ Disconnect → Connect ပြန်လုပ်ပေးပါ (Drive scope ရရန်)။
+                  </div>
+                )}
+                <button
+                  className="btn btn-xs"
+                  disabled={!ytStatus.connected || archivingDrive || (!hasVideo && !hasThumb)}
+                  onClick={startDriveArchive}
+                  style={{ width: '100%', borderColor: '#22d3ee', color: '#22d3ee' }}
+                >
+                  <Upload size={12} /> {archivingDrive ? 'Backing up to 5TB Drive...' : 'Backup MP4 + Anim + Thumb + SRT to 5TB Drive'}
+                </button>
+                {driveJob && (
+                  <div style={{ fontSize: 11 }}>
+                    <div className="row" style={{ justifyContent: 'space-between', marginBottom: 3 }}>
+                      <span style={{ color: '#22d3ee' }}>{driveJob.stage}</span>
+                      <span>{driveJob.progress || 0}%</span>
+                    </div>
+                    <div className="progress-track">
+                      <div className="progress-fill" style={{ width: `${driveJob.progress || 0}%` }} />
+                    </div>
+                    {driveJob.error && <div style={{ color: '#fca5a5', marginTop: 4 }}>{driveJob.error}</div>}
+                  </div>
+                )}
+                {episode.archive?.rootFolderUrl && (
+                  <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                    <a className="btn btn-xs" href={episode.archive.rootFolderUrl} target="_blank" rel="noreferrer">
+                      <ExternalLink size={11} /> Drive Folder
+                    </a>
+                    {episode.archive.video?.url && (
+                      <a className="btn btn-xs" href={episode.archive.video.url} target="_blank" rel="noreferrer">
+                        <ExternalLink size={11} /> MP4 on Drive
+                      </a>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           </div>
