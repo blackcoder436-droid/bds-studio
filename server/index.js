@@ -10,6 +10,7 @@ import ffmpegPath from 'ffmpeg-static';
 import ffprobeStatic from 'ffprobe-static';
 import { generateAssContent, generateSrtContent, getDefaultMyanmarFont } from './subtitles.js';
 import { transcribeAudioWithGemini, generateVisualWithGemini } from './ai.js';
+import { splitAudioIntoChunks, generateAiSrtForAudio } from './aiSrt.js';
 import { attachMcpEndpoint, checkWhisperAvailable, runWhisperAlignForApi, renderThumbnailV3 } from './mcp.js';
 import { createDiskStore } from './store.js';
 import { createProjectManager } from './projects.js';
@@ -581,8 +582,8 @@ function cleanupOldOutputs({ tempMaxHours = 24, exportMaxDays = 7 } = {}) {
     }
   }
 
-  // 1. Clean temp preview/frame/QA folders > tempMaxHours
-  for (const sub of ['_sub_preview', '_thumb_frames', '_qa_sheets']) {
+  // 1. Clean temp preview/frame/QA/chunk folders > tempMaxHours
+  for (const sub of ['_sub_preview', '_thumb_frames', '_qa_sheets', '_audio_chunks']) {
     const dir = path.join(OUTPUTS_DIR, sub);
     if (!fs.existsSync(dir)) continue;
     for (const name of fs.readdirSync(dir)) {
@@ -1827,6 +1828,136 @@ app.post('/api/audio/trim', async (req, res) => {
       driveBackup,
       episode,
     });
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
+});
+
+// Split long MP3 into sequential 10/12/15-min chunks for Gemini Web Chat SRT workflow (Zero API Key)
+app.post('/api/audio/split-chunks', async (req, res) => {
+  try {
+    const audioFile = path.basename(String(req.body?.audioFile || ''));
+    const chunkMinutes = Math.max(2, Math.min(30, Number(req.body?.chunkMinutes) || 10));
+    if (!audioFile) return res.status(400).json({ error: 'audioFile is required' });
+    const srcPath = path.join(UPLOADS_DIR, audioFile);
+    if (!fs.existsSync(srcPath)) return res.status(404).json({ error: 'Audio file not found' });
+
+    const safeSlug = path.basename(audioFile, path.extname(audioFile)).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const folderName = `${safeSlug}_${chunkMinutes}m`;
+    const outDir = path.join(OUTPUTS_DIR, '_audio_chunks', folderName);
+
+    const { totalDur, chunks } = await splitAudioIntoChunks({
+      audioPath: srcPath,
+      outDir,
+      chunkMinutes,
+      runFfmpeg,
+      probeDuration,
+      bitrate: '96k',
+      sampleRate: 24000,
+      channels: 1,
+      prefix: 'part',
+    });
+
+    const mapped = chunks.map((c) => {
+      const rel = `/outputs/_audio_chunks/${folderName}/${c.filename}`;
+      return {
+        index: c.index,
+        total: c.total,
+        label: c.label,
+        startSec: c.startSec,
+        endSec: c.endSec,
+        durationSec: c.durationSec,
+        filename: c.filename,
+        bytes: c.bytes,
+        previewUrl: rel,
+        downloadUrl: `/api/download?file=${encodeURIComponent(rel)}`,
+      };
+    });
+
+    res.json({ ok: true, duration: totalDur, chunkMinutes, chunks: mapped });
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
+});
+
+// Zero-Click 1-Click AI SRT Generator (Gemini Audio REST API, auto-chunked for 60+ min files)
+app.post('/api/ai/generate-srt', async (req, res) => {
+  try {
+    const audioFile = path.basename(String(req.body?.audioFile || ''));
+    const episodeId = String(req.body?.episodeId || '').trim();
+    const referenceText = String(req.body?.referenceText || '').trim();
+    const title = String(req.body?.title || '').trim();
+    const chunkMinutes = Math.max(3, Math.min(12, Number(req.body?.chunkMinutes) || 6));
+
+    if (!audioFile) return res.status(400).json({ error: 'audioFile is required' });
+    const srcPath = path.join(UPLOADS_DIR, audioFile);
+    if (!fs.existsSync(srcPath)) return res.status(404).json({ error: 'Audio file not found' });
+
+    const apiKey = getGeminiKey();
+    if (!apiKey) {
+      return res.status(400).json({
+        error: 'Gemini API key is not set. Enter your key in AI SRT Settings (or VPS .env GEMINI_API_KEY).',
+        needsKey: true,
+      });
+    }
+
+    const jobId = `aisrt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const jobState = {
+      id: jobId,
+      status: 'running',
+      stage: 'Starting 1-Click AI SRT...',
+      progress: 5,
+      outputs: {},
+      meta: { episodeId, audioFile },
+      error: null,
+    };
+    jobs.set(jobId, jobState);
+    persistJobs();
+    res.json({ jobId });
+
+    (async () => {
+      try {
+        const result = await generateAiSrtForAudio({
+          audioPath: srcPath,
+          apiKey,
+          referenceText,
+          title,
+          chunkMinutes,
+          runFfmpeg,
+          probeDuration,
+          tempDir: OUTPUTS_DIR,
+          onProgress: (pct, stage) => {
+            jobState.progress = pct;
+            jobState.stage = stage;
+            persistJobs();
+          },
+        });
+
+        if (episodeId) {
+          const cur = episodeManager.get(episodeId);
+          if (cur) {
+            episodeManager.update(episodeId, {
+              subtitles: {
+                ...(cur.subtitles || {}),
+                status: result.segments.length ? 'ready' : 'pending',
+                segments: result.segments,
+              },
+            });
+          }
+        }
+
+        jobState.status = 'done';
+        jobState.progress = 100;
+        jobState.stage = `AI SRT ready (${result.count} segments via ${result.model})`;
+        jobState.outputs = result;
+        persistJobs();
+      } catch (err) {
+        jobState.status = 'error';
+        jobState.error = err.message || String(err);
+        jobState.stage = 'AI SRT failed';
+        persistJobs();
+      }
+    })();
   } catch (err) {
     res.status(500).json({ error: err.message || String(err) });
   }

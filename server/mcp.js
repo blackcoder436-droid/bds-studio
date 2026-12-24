@@ -444,10 +444,31 @@ const MCP_TOOLS = [
         },
         subtitle_srt: {
           type: 'string',
-          description: 'Optional raw SRT text to parse and replace the episode subtitles directly.',
+          description: 'Optional raw SRT text to parse and replace (or append to) the episode subtitles directly.',
+        },
+        append_subtitles: {
+          type: 'boolean',
+          description: 'If true, append subtitle_segments / subtitle_srt to existing subtitles (sorted by start) instead of replacing. Great for long 60-min chanting files pushed in parts.',
+        },
+        subtitle_offset_sec: {
+          type: 'number',
+          description: 'Optional timestamp offset in seconds to add to every cue in subtitle_segments / subtitle_srt (e.g. 600 for Part 2 starting at 10:00).',
         },
       },
       required: ['episode_id'],
+    },
+  },
+  {
+    name: 'generate_ai_srt',
+    description:
+      'Start an async 1-click AI SRT transcription job (Gemini Audio, auto-chunked for long 60+ min MP3s) for an episode or audio_id. Saves segments straight onto the episode when done. Poll get_job(job_id).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        episode_id: { type: 'string', description: 'Optional episode_id to attach generated SRT segments to.' },
+        audio_id: { type: 'string', description: 'Optional audio filename (defaults to episode audio).' },
+        chunk_minutes: { type: 'number', description: 'Chunk length in minutes (default 6).' },
+      },
     },
   },
   {
@@ -1700,19 +1721,25 @@ export function attachMcpEndpoint(app, deps) {
             duration: Number(dur.toFixed(2)),
           };
         }
+        const subOffset = Number(args.subtitle_offset_sec) || 0;
+        const mergeSubs = (incoming) => {
+          const base = args.append_subtitles ? [...(cur.subtitles?.segments || [])] : [];
+          const combined = [...base, ...incoming].sort((a, b) => a.start - b.start);
+          return {
+            ...(cur.subtitles || {}),
+            status: combined.length ? 'ready' : 'pending',
+            segments: combined,
+          };
+        };
         if (Array.isArray(args.subtitle_segments)) {
           const normalized = args.subtitle_segments.map((s, i) => ({
             id: `mcp-${Date.now()}-${i}`,
-            start: Number(Number(s.start || 0).toFixed(2)),
-            end: Number(Number(s.end || 0).toFixed(2)),
+            start: Number((Number(s.start || 0) + subOffset).toFixed(2)),
+            end: Number((Number(s.end || 0) + subOffset).toFixed(2)),
             pali: String(s.text ?? s.pali ?? '').trim(),
             en: String(s.en || '').trim(),
           }));
-          patch.subtitles = {
-            ...(cur.subtitles || {}),
-            status: normalized.length ? 'ready' : 'pending',
-            segments: normalized,
-          };
+          patch.subtitles = mergeSubs(normalized);
         } else if (typeof args.subtitle_srt === 'string' && args.subtitle_srt.includes('-->')) {
           const toSec = (t) => {
             const m = t.trim().match(/(\d+):(\d+):(\d+)[,.](\d+)/);
@@ -1727,17 +1754,13 @@ export function attachMcpEndpoint(app, deps) {
             const [a, b] = ls[ti].split('-->');
             parsed.push({
               id: `srt-${Date.now()}-${parsed.length}`,
-              start: Number(toSec(a).toFixed(2)),
-              end: Number(toSec(b).toFixed(2)),
+              start: Number((toSec(a) + subOffset).toFixed(2)),
+              end: Number((toSec(b) + subOffset).toFixed(2)),
               pali: ls.slice(ti + 1).join(' '),
               en: '',
             });
           }
-          patch.subtitles = {
-            ...(cur.subtitles || {}),
-            status: parsed.length ? 'ready' : 'pending',
-            segments: parsed,
-          };
+          patch.subtitles = mergeSubs(parsed);
         }
         const updated = episodeManager.update(args.episode_id, patch, {
           fromMcp: true,
@@ -1883,6 +1906,34 @@ export function attachMcpEndpoint(app, deps) {
         const d = await resp.json();
         if (!resp.ok) throw new Error(d.error || 'verify_audio failed');
         return d;
+      }
+
+      case 'generate_ai_srt': {
+        const ep = args.episode_id ? episodeManager.get(args.episode_id) : null;
+        const audioFile = args.audio_id || ep?.audio?.file || '';
+        if (!audioFile) throw new Error('audio_id or episode_id with attached audio is required.');
+        const resp = await fetch(`http://127.0.0.1:${process.env.PORT || 3456}/api/ai/generate-srt`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(getMcpToken() ? { Authorization: `Bearer ${getMcpToken()}` } : {}),
+          },
+          body: JSON.stringify({
+            audioFile,
+            episodeId: ep?.id || args.episode_id || '',
+            referenceText: ep?.referenceText || '',
+            title: ep?.burmeseTitle || '',
+            chunkMinutes: Number(args.chunk_minutes) || 6,
+          }),
+        });
+        const d = await resp.json();
+        if (!resp.ok) throw new Error(d.error || 'generate_ai_srt failed');
+        return {
+          ok: true,
+          job_id: d.jobId,
+          status: 'running',
+          note: 'Poll get_job(job_id) until done; subtitles auto-save to the episode.',
+        };
       }
 
       default:
