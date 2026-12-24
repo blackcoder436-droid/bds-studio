@@ -186,10 +186,15 @@ export async function splitAudioIntoChunks({
   return { totalDur, chunkMinutes, chunks };
 }
 
-async function callGeminiAudioSrt({ apiKey, audioBase64, prompt, models = ['gemini-2.5-flash', 'gemini-2.0-flash'] }) {
+async function callGeminiAudioSrt({
+  apiKey,
+  audioBase64,
+  prompt,
+  models = ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-flash-latest', 'gemini-3-flash-preview'],
+}) {
   let lastErr = null;
   for (const model of models) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
     const body = {
       contents: [
         {
@@ -212,7 +217,10 @@ async function callGeminiAudioSrt({ apiKey, audioBase64, prompt, models = ['gemi
 
     const resp = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
       body: JSON.stringify(body),
     });
 
@@ -220,8 +228,11 @@ async function callGeminiAudioSrt({ apiKey, audioBase64, prompt, models = ['gemi
     if (!resp.ok) {
       const msg = data?.error?.message || `Gemini HTTP ${resp.status}`;
       lastErr = new Error(`${model}: ${msg}`);
-      // If model not found / overloaded, try next fallback model
-      if (resp.status === 404 || resp.status === 429 || resp.status >= 500) continue;
+      // If model not found / rate-limited / overloaded, try next fallback model
+      if (resp.status === 404 || resp.status === 429 || resp.status >= 500) {
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
       throw lastErr;
     }
 

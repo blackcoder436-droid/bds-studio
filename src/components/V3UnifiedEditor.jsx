@@ -18,6 +18,7 @@ import {
   Sparkles,
   Copy,
   ExternalLink,
+  KeyRound,
 } from 'lucide-react';
 
 function fmtTc(sec) {
@@ -59,6 +60,16 @@ export default function V3UnifiedEditor({
   const [audioChunks, setAudioChunks] = useState([]);
   const [splitErr, setSplitErr] = useState('');
 
+  // 1-Click AI SRT (Gemini 3.5 Flash / Flash-Lite, auto-chunked for 1-4h MP3s)
+  const [hasGeminiKey, setHasGeminiKey] = useState(false);
+  const [maskedKey, setMaskedKey] = useState('');
+  const [keyOpen, setKeyOpen] = useState(false);
+  const [keyInput, setKeyInput] = useState('');
+  const [keySaving, setKeySaving] = useState(false);
+  const [aiSrtBusy, setAiSrtBusy] = useState(false);
+  const [aiSrtJob, setAiSrtJob] = useState(null);
+  const [aiSrtErr, setAiSrtErr] = useState('');
+
   const [burnFrameUrl, setBurnFrameUrl] = useState('');
   const [burnFont, setBurnFont] = useState('');
   const [burnBusy, setBurnBusy] = useState(false);
@@ -94,6 +105,95 @@ export default function V3UnifiedEditor({
     setSplitErr('');
     setImportOkMsg('');
   }, [episode.id, episode?.audio?.file]);
+
+  useEffect(() => {
+    fetch('/api/config')
+      .then((r) => r.json())
+      .then((d) => {
+        setHasGeminiKey(Boolean(d.hasGeminiKey));
+        setMaskedKey(d.maskedKey || '');
+      })
+      .catch(() => {});
+  }, []);
+
+  const saveGeminiApiKey = async () => {
+    const k = keyInput.trim();
+    if (!k) return;
+    setKeySaving(true);
+    try {
+      const resp = await fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ geminiApiKey: k }),
+      });
+      const d = await resp.json();
+      if (resp.ok) {
+        setHasGeminiKey(Boolean(d.hasGeminiKey));
+        setMaskedKey(d.maskedKey || '');
+        setKeyInput('');
+        setKeyOpen(false);
+        setAiSrtErr('');
+      }
+    } finally {
+      setKeySaving(false);
+    }
+  };
+
+  const runAiSrt = async () => {
+    if (!audio.file) return;
+    if (!hasGeminiKey) {
+      setKeyOpen(true);
+      setAiSrtErr('1-Click AI SRT သုံးရန် Gemini API Key တစ်ကြိမ် ထည့်သိမ်းပေးပါ။');
+      return;
+    }
+    setAiSrtErr('');
+    setAiSrtBusy(true);
+    setAiSrtJob({ status: 'running', stage: 'Starting 1-Click AI SRT...', progress: 5 });
+    try {
+      const resp = await fetch('/api/ai/generate-srt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioFile: audio.file,
+          episodeId: episode.id,
+          referenceText: (episode.referenceText || '').trim(),
+          title: episode.burmeseTitle || '',
+          chunkMinutes: 6,
+        }),
+      });
+      const d = await resp.json();
+      if (!resp.ok) {
+        if (d.needsKey) setKeyOpen(true);
+        throw new Error(d.error || 'AI SRT failed');
+      }
+      const poll = setInterval(async () => {
+        try {
+          const jr = await fetch(`/api/jobs/${d.jobId}`);
+          const jd = await jr.json();
+          setAiSrtJob(jd);
+          if (jd.status === 'done') {
+            clearInterval(poll);
+            setAiSrtBusy(false);
+            if (Array.isArray(jd.outputs?.segments)) {
+              setSegments(jd.outputs.segments);
+            }
+            if (onRefresh) onRefresh();
+          } else if (jd.status === 'error') {
+            clearInterval(poll);
+            setAiSrtBusy(false);
+            setAiSrtErr(jd.error || 'AI SRT failed');
+          }
+        } catch (e) {
+          clearInterval(poll);
+          setAiSrtBusy(false);
+          setAiSrtErr(e.message || String(e));
+        }
+      }, 1500);
+    } catch (err) {
+      setAiSrtErr(err.message || String(err));
+      setAiSrtBusy(false);
+    }
+  };
 
   const buildGeminiSrtPrompt = () => {
     const hasRef = Boolean((episode.referenceText || '').trim());
@@ -1298,15 +1398,30 @@ export default function V3UnifiedEditor({
             <button
               className="btn btn-xs"
               style={{
-                background: 'linear-gradient(135deg, #2563eb, #7c3aed)',
+                background: 'linear-gradient(135deg, #0ea5e9, #6366f1)',
                 color: '#fff',
-                borderColor: '#60a5fa',
+                borderColor: '#38bdf8',
                 fontWeight: 700,
               }}
-              onClick={openGeminiWebWithPrompt}
-              title="Copies Burmese/Pali SRT prompt and opens Gemini Web Chat (Zero API)"
+              disabled={!audio.file || aiSrtBusy}
+              onClick={runAiSrt}
+              title="1-Click Auto-Chunked AI SRT (Gemini 3.5 Flash / Flash-Lite — handles 1-4h MP3s with 0% VPS load)"
             >
-              <Sparkles size={12} /> {copiedPrompt ? 'Prompt Copied! Opening Gemini...' : 'Open Gemini Web + Copy Prompt'} <ExternalLink size={10} />
+              <Sparkles size={12} /> {aiSrtBusy ? aiSrtJob?.stage || 'AI Generating SRT...' : '1-Click AI SRT'}
+            </button>
+            <button
+              className={`btn btn-xs ${keyOpen ? 'btn-primary' : ''}`}
+              onClick={() => setKeyOpen((v) => !v)}
+              title={hasGeminiKey ? `Gemini Key Saved (${maskedKey})` : 'Set Gemini API Key'}
+            >
+              <KeyRound size={11} /> {hasGeminiKey ? 'API Ready' : 'Set API Key'}
+            </button>
+            <button
+              className="btn btn-xs"
+              onClick={openGeminiWebWithPrompt}
+              title="Copies Burmese/Pali SRT prompt and opens Gemini Web Chat"
+            >
+              <ExternalLink size={11} /> {copiedPrompt ? 'Copied!' : 'Gemini Web'}
             </button>
             <label
               className="btn btn-primary btn-xs"
@@ -1382,6 +1497,52 @@ export default function V3UnifiedEditor({
             </button>
           </div>
         </div>
+
+        {keyOpen && (
+          <div className="asset-card" style={{ padding: 10, display: 'flex', flexDirection: 'column', gap: 6, borderColor: 'rgba(56, 189, 248, 0.45)' }}>
+            <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+              <strong style={{ fontSize: 12, color: '#38bdf8' }}>
+                1-Click AI SRT — Gemini API Key {hasGeminiKey ? `(Saved: ${maskedKey})` : '(Not set yet)'}
+              </strong>
+              <span style={{ fontSize: 11, color: 'var(--muted)' }}>
+                Supports AQ.Ab8RN6... &amp; AIzaSy... keys (gemini-3.5-flash / flash-lite)
+              </span>
+            </div>
+            <div className="row" style={{ gap: 6 }}>
+              <input
+                type="password"
+                className="input"
+                style={{ fontSize: 12, padding: '5px 8px' }}
+                placeholder="Paste Gemini API Key..."
+                value={keyInput}
+                onChange={(e) => setKeyInput(e.target.value)}
+              />
+              <button className="btn btn-primary btn-xs" disabled={keySaving || !keyInput.trim()} onClick={saveGeminiApiKey}>
+                {keySaving ? 'Saving...' : 'Save Key'}
+              </button>
+              <button className="btn btn-xs" onClick={() => setKeyOpen(false)}>Close</button>
+            </div>
+          </div>
+        )}
+
+        {aiSrtJob && (aiSrtBusy || aiSrtJob.status === 'done') && (
+          <div className="asset-card" style={{ padding: 8, borderColor: aiSrtJob.status === 'done' ? 'rgba(74, 222, 128, 0.4)' : 'rgba(56, 189, 248, 0.4)' }}>
+            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
+              <span style={{ fontSize: 11.5, color: aiSrtJob.status === 'done' ? '#4ade80' : '#38bdf8' }}>
+                {aiSrtJob.stage}
+              </span>
+              <span style={{ fontSize: 11.5, fontWeight: 700 }}>{aiSrtJob.progress || 0}%</span>
+            </div>
+            <div className="progress-track">
+              <div className="progress-fill" style={{ width: `${aiSrtJob.progress || 0}%` }} />
+            </div>
+          </div>
+        )}
+        {aiSrtErr && (
+          <div style={{ color: '#fca5a5', fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
+            <AlertCircle size={14} /> {aiSrtErr}
+          </div>
+        )}
 
         {importOkMsg && (
           <div style={{ color: '#4ade80', fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
