@@ -4,7 +4,6 @@ import {
   Play,
   Pause,
   Upload,
-  Cpu,
   Film,
   Eye,
   Scissors,
@@ -17,8 +16,8 @@ import {
   AlertCircle,
   FileText,
   Sparkles,
-  KeyRound,
   Copy,
+  ExternalLink,
 } from 'lucide-react';
 
 function fmtTc(sec) {
@@ -45,10 +44,10 @@ export default function V3UnifiedEditor({
   const [currentTime, setCurrentTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
 
-  const [refOpen, setRefOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [importText, setImportText] = useState('');
   const [importErr, setImportErr] = useState('');
+  const [importOkMsg, setImportOkMsg] = useState('');
   const [importOffsetSec, setImportOffsetSec] = useState(0);
   const [importMode, setImportMode] = useState('replace'); // 'replace' | 'append'
   const [copiedPrompt, setCopiedPrompt] = useState(false);
@@ -59,20 +58,6 @@ export default function V3UnifiedEditor({
   const [splitBusy, setSplitBusy] = useState(false);
   const [audioChunks, setAudioChunks] = useState([]);
   const [splitErr, setSplitErr] = useState('');
-
-  // Zero-Click 1-Click AI SRT state
-  const [hasGeminiKey, setHasGeminiKey] = useState(false);
-  const [maskedKey, setMaskedKey] = useState('');
-  const [keyOpen, setKeyOpen] = useState(false);
-  const [keyInput, setKeyInput] = useState('');
-  const [keySaving, setKeySaving] = useState(false);
-  const [aiSrtBusy, setAiSrtBusy] = useState(false);
-  const [aiSrtJob, setAiSrtJob] = useState(null);
-  const [aiSrtErr, setAiSrtErr] = useState('');
-
-  const [whisperBusy, setWhisperBusy] = useState(false);
-  const [whisperStage, setWhisperStage] = useState('');
-  const [whisperErr, setWhisperErr] = useState('');
 
   const [burnFrameUrl, setBurnFrameUrl] = useState('');
   const [burnFont, setBurnFont] = useState('');
@@ -107,38 +92,99 @@ export default function V3UnifiedEditor({
     setTrimEndSec(Math.round(episode?.audio?.duration || 120));
     setAudioChunks([]);
     setSplitErr('');
+    setImportOkMsg('');
   }, [episode.id, episode?.audio?.file]);
 
-  useEffect(() => {
-    fetch('/api/config')
-      .then((r) => r.json())
-      .then((d) => {
-        setHasGeminiKey(Boolean(d.hasGeminiKey));
-        setMaskedKey(d.maskedKey || '');
-      })
-      .catch(() => {});
-  }, []);
+  const buildGeminiSrtPrompt = () => {
+    const hasRef = Boolean((episode.referenceText || '').trim());
+    return hasRef
+      ? `ဒီ MP3 တရားတော်အသံဖိုင် (${episode.burmeseTitle || 'Dhamma Chanting'}) ကို နားထောင်ပြီး .srt subtitle file အနေနဲ့ ထုတ်ပေးပါ။\n- တကယ်ရွတ်ဖတ်တဲ့ အချိန်အတိအကျနဲ့ ကိုက်ညီပါစေ (1 cue = 1.5s–5.5s, တစ်ကြောင်း စာလုံး ၄၅ လုံးထက်မပိုရ)\n- Download လုပ်လို့ရတဲ့ .srt ဖိုင် (သို့မဟုတ် .srt text အပြည့်) ပြန်ပေးပါ။\n\nReference text:\n${episode.referenceText}`
+      : `ဒီ MP3 တရားတော်အသံဖိုင် (${episode.burmeseTitle || 'Dhamma Chanting'}) ကို နားထောင်ပြီး မြန်မာ/ပါဠိ Unicode အမှန်နဲ့ .srt subtitle file အနေနဲ့ ထုတ်ပေးပါ။\n- တကယ်ရွတ်ဖတ်တဲ့ အသံအချိန်အတိအကျနဲ့ ကိုက်ညီပါစေ (1 cue = 1.5s–5.5s, တစ်ကြောင်း စာလုံး ၄၅ လုံးထက်မပိုရ)\n- 00:00:00,000 မှ စပြီး အဆုံးထိ အပြည့်အစုံ .srt file အနေနဲ့ ထုတ်ပေးပါ။`;
+  };
 
-  const saveGeminiApiKey = async () => {
-    const k = keyInput.trim();
-    if (!k) return;
-    setKeySaving(true);
-    try {
-      const resp = await fetch('/api/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ geminiApiKey: k }),
-      });
-      const d = await resp.json();
-      if (resp.ok) {
-        setHasGeminiKey(Boolean(d.hasGeminiKey));
-        setMaskedKey(d.maskedKey || '');
-        setKeyInput('');
-        setKeyOpen(false);
-        setAiSrtErr('');
+  const openGeminiWebWithPrompt = () => {
+    navigator.clipboard.writeText(buildGeminiSrtPrompt()).catch(() => {});
+    setCopiedPrompt(true);
+    setTimeout(() => setCopiedPrompt(false), 2600);
+    window.open('https://gemini.google.com/app', '_blank', 'noopener,noreferrer');
+  };
+
+  const parseAndLoadSrtOrJson = (rawInput, mode = importMode, offset = importOffsetSec, sourceLabel = '') => {
+    setImportErr('');
+    setImportOkMsg('');
+    const raw = String(rawInput || '')
+      .replace(/^\uFEFF/, '')
+      .trim()
+      .replace(/^```(?:json|srt|vtt)?\s*/i, '')
+      .replace(/```\s*$/, '')
+      .trim();
+    if (!raw) return false;
+    const off = Number(offset) || 0;
+
+    const toSec = (t) => {
+      const s = String(t || '').trim();
+      const hms = s.match(/(\d+):(\d+):(\d+)[,.](\d+)/);
+      if (hms) return +hms[1] * 3600 + +hms[2] * 60 + +hms[3] + +hms[4].padEnd(3, '0').slice(0, 3) / 1000;
+      const ms = s.match(/(\d+):(\d+)[,.](\d+)/);
+      if (ms) return +ms[1] * 60 + +ms[2] + +ms[3].padEnd(3, '0').slice(0, 3) / 1000;
+      return Number(s) || 0;
+    };
+
+    let incoming = [];
+    if (raw.startsWith('[')) {
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr) || !arr.length) throw new Error('Empty JSON array');
+      incoming = arr
+        .map((item, i) => ({
+          id: `imp-${Date.now()}-${i}`,
+          start: Number((Number(item.start || 0) + off).toFixed(2)),
+          end: Number((Number(item.end || 0) + off).toFixed(2)),
+          pali: String(item.text ?? item.pali ?? '').trim(),
+          en: String(item.en || '').trim(),
+        }))
+        .filter((x) => x.pali && x.end > x.start);
+    } else if (raw.includes('-->')) {
+      for (const blk of raw.replace(/\r/g, '').split(/\n\n+/)) {
+        const ls = blk
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean);
+        const ti = ls.findIndex((l) => l.includes('-->'));
+        if (ti === -1) continue;
+        const [a, b] = ls[ti].split('-->');
+        const st = Number((toSec(a) + off).toFixed(2));
+        const en = Number((toSec(b) + off).toFixed(2));
+        const txt = ls.slice(ti + 1).join(' ').trim();
+        if (!txt || en <= st) continue;
+        incoming.push({
+          id: `srt-${Date.now()}-${incoming.length}`,
+          start: st,
+          end: en,
+          pali: txt,
+          en: '',
+        });
       }
-    } finally {
-      setKeySaving(false);
+      if (!incoming.length) throw new Error('No valid SRT cues found');
+    } else {
+      throw new Error('Invalid format — upload a .srt file or paste SRT / JSON array');
+    }
+
+    const base = mode === 'append' ? [...subs] : [];
+    const merged = [...base, ...incoming].sort((a, b) => a.start - b.start);
+    setSegments(merged);
+    setImportOkMsg(
+      `✅ Loaded ${incoming.length} cues${sourceLabel ? ` from ${sourceLabel}` : ''}${off ? ` (+${Math.round(off)}s offset)` : ''} — Total ${merged.length} segments!`
+    );
+    return true;
+  };
+
+  const handleUploadSrtFile = async (file) => {
+    if (!file) return;
+    try {
+      const txt = await file.text();
+      parseAndLoadSrtOrJson(txt, importOpen ? importMode : 'replace', importOpen ? importOffsetSec : 0, file.name);
+    } catch (e) {
+      setImportErr(e.message || String(e));
     }
   };
 
@@ -162,65 +208,9 @@ export default function V3UnifiedEditor({
     }
   };
 
-  const runAiSrt = async () => {
-    if (!audio.file) return;
-    if (!hasGeminiKey) {
-      setKeyOpen(true);
-      setAiSrtErr('1-Click AI SRT သုံးရန် Gemini API Key တစ်ကြိမ် ထည့်ပေးပါ (အောက်မှာ Save Key နှိပ်ပါ)။');
-      return;
-    }
-    setAiSrtErr('');
-    setAiSrtBusy(true);
-    setAiSrtJob({ status: 'running', stage: 'Starting 1-Click AI SRT...', progress: 5 });
-    try {
-      const resp = await fetch('/api/ai/generate-srt', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          audioFile: audio.file,
-          episodeId: episode.id,
-          referenceText: (episode.referenceText || '').trim(),
-          title: episode.burmeseTitle || '',
-          chunkMinutes: 6,
-        }),
-      });
-      const d = await resp.json();
-      if (!resp.ok) {
-        if (d.needsKey) setKeyOpen(true);
-        throw new Error(d.error || 'AI SRT failed');
-      }
-      const poll = setInterval(async () => {
-        try {
-          const jr = await fetch(`/api/jobs/${d.jobId}`);
-          const jd = await jr.json();
-          setAiSrtJob(jd);
-          if (jd.status === 'done') {
-            clearInterval(poll);
-            setAiSrtBusy(false);
-            if (Array.isArray(jd.outputs?.segments)) {
-              setSegments(jd.outputs.segments);
-            }
-            if (onRefresh) onRefresh();
-          } else if (jd.status === 'error') {
-            clearInterval(poll);
-            setAiSrtBusy(false);
-            setAiSrtErr(jd.error || 'AI SRT failed');
-          }
-        } catch (e) {
-          clearInterval(poll);
-          setAiSrtBusy(false);
-          setAiSrtErr(e.message || String(e));
-        }
-      }, 1500);
-    } catch (err) {
-      setAiSrtErr(err.message || String(err));
-      setAiSrtBusy(false);
-    }
-  };
-
   const copyMasterBrainMcpPrompt = () => {
     const durMin = (duration / 60).toFixed(1);
-    const msg = `Studio Episode "${episode.burmeseTitle || episode.id}" (episode_id: ${episode.id}, audio_id: ${audio.file || 'none'}, duration: ${durMin} min) အတွက် Subtitle (.srt) ထည့်ပေးပါ။\n- MCP tool: update_episode(episode_id="${episode.id}", subtitle_srt="...", append_subtitles=false, subtitle_offset_sec=0) သို့မဟုတ် အရှည်ဖိုင်ဆိုရင် append_subtitles=true + subtitle_offset_sec နဲ့ အပိုင်းလိုက် ထည့်ပေးပါ။\n- (သို့မဟုတ်) Studio API key ရှိရင် generate_ai_srt(episode_id="${episode.id}") ခေါ်ပေးပါ။`;
+    const msg = `Studio Episode "${episode.burmeseTitle || episode.id}" (episode_id: ${episode.id}, audio_id: ${audio.file || 'none'}, duration: ${durMin} min) အတွက် Subtitle (.srt) ထည့်ပေးပါ။\nMCP tool: update_episode(episode_id="${episode.id}", subtitle_srt="...", append_subtitles=false, subtitle_offset_sec=0)`;
     navigator.clipboard.writeText(msg);
     setCopiedMcpPrompt(true);
     setTimeout(() => setCopiedMcpPrompt(false), 2200);
@@ -536,69 +526,6 @@ export default function V3UnifiedEditor({
         audio: { ...audio, status: 'ready', file: d.filename, url: d.url, duration: d.duration },
       });
       onRefresh();
-    }
-  };
-
-  const runWhisper = async () => {
-    if (!audio.file) return;
-    setWhisperErr('');
-    setWhisperBusy(true);
-    setWhisperStage('Starting async Whisper job...');
-    try {
-      const resp = await fetch('/api/whisper/transcribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          audioFile: audio.file,
-          referenceText: (episode.referenceText || '').trim(),
-          maxChars: 48,
-        }),
-      });
-      const text = await resp.text();
-      let d;
-      try {
-        d = JSON.parse(text);
-      } catch {
-        throw new Error(`Server returned non-JSON (HTTP ${resp.status})`);
-      }
-      if (!resp.ok) throw new Error(d.error || 'Whisper alignment failed');
-
-      if (d.jobId) {
-        setWhisperStage('Whisper medium running on server (no timeout)...');
-        const poll = setInterval(async () => {
-          try {
-            const jr = await fetch(`/api/jobs/${d.jobId}`);
-            const jd = await jr.json();
-            setWhisperStage(jd.stage || 'Transcribing...');
-            if (jd.status === 'done') {
-              clearInterval(poll);
-              setWhisperBusy(false);
-              setWhisperStage('');
-              if (Array.isArray(jd.outputs?.segments)) {
-                setSegments(jd.outputs.segments);
-              }
-            } else if (jd.status === 'error') {
-              clearInterval(poll);
-              setWhisperBusy(false);
-              setWhisperStage('');
-              setWhisperErr(jd.error || 'Whisper alignment failed');
-            }
-          } catch (e) {
-            clearInterval(poll);
-            setWhisperBusy(false);
-            setWhisperStage('');
-            setWhisperErr(e.message);
-          }
-        }, 1500);
-      } else if (Array.isArray(d.subtitles)) {
-        setSegments(d.subtitles);
-        setWhisperBusy(false);
-        setWhisperStage('');
-      }
-    } catch (err) {
-      setWhisperErr(err.message);
-      setWhisperBusy(false);
-      setWhisperStage('');
     }
   };
 
@@ -1361,7 +1288,7 @@ export default function V3UnifiedEditor({
         </div>
       </div>
 
-      {/* BOTTOM FULL-WIDTH: WAVEFORM + AI SRT / GEMINI WEB CHUNKS / MCP / WHISPER */}
+      {/* BOTTOM FULL-WIDTH: WAVEFORM + GEMINI WEB SRT WORKFLOW (ZERO API) */}
       <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
           <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
@@ -1371,43 +1298,46 @@ export default function V3UnifiedEditor({
             <button
               className="btn btn-xs"
               style={{
-                background: 'linear-gradient(135deg, #0ea5e9, #6366f1)',
+                background: 'linear-gradient(135deg, #2563eb, #7c3aed)',
                 color: '#fff',
-                borderColor: '#38bdf8',
+                borderColor: '#60a5fa',
                 fontWeight: 700,
               }}
-              disabled={!audio.file || aiSrtBusy}
-              onClick={runAiSrt}
-              title="Zero-Click AI SRT (Gemini Audio, auto-chunks 60+ min files)"
+              onClick={openGeminiWebWithPrompt}
+              title="Copies Burmese/Pali SRT prompt and opens Gemini Web Chat (Zero API)"
             >
-              <Sparkles size={12} /> {aiSrtBusy ? aiSrtJob?.stage || 'AI Generating SRT...' : '1-Click AI SRT'}
+              <Sparkles size={12} /> {copiedPrompt ? 'Prompt Copied! Opening Gemini...' : 'Open Gemini Web + Copy Prompt'} <ExternalLink size={10} />
             </button>
-            <button
-              className={`btn btn-xs ${keyOpen ? 'btn-primary' : ''}`}
-              onClick={() => setKeyOpen((v) => !v)}
-              title={hasGeminiKey ? `Gemini API Key configured (${maskedKey})` : 'Set Gemini API Key for 1-Click AI SRT'}
+            <label
+              className="btn btn-primary btn-xs"
+              style={{ cursor: 'pointer', fontWeight: 700 }}
+              title="Upload .srt file directly from Gemini Web Chat"
             >
-              <KeyRound size={11} /> {hasGeminiKey ? 'API Ready' : 'Set API Key'}
-            </button>
+              <Upload size={12} /> Upload .SRT File
+              <input
+                type="file"
+                accept=".srt,.vtt,.txt,.json"
+                hidden
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) handleUploadSrtFile(f);
+                  e.target.value = '';
+                }}
+              />
+            </label>
             <button
               className={`btn btn-xs ${importOpen ? 'btn-primary' : ''}`}
               onClick={() => setImportOpen((v) => !v)}
-              title="Free / Zero-API: Split long MP3 into chunks, upload to Gemini Web Chat, paste SRT with auto-offset"
+              title="Download/Split MP3 chunks, Paste SRT/JSON, or Append with Time Offset"
             >
-              <Upload size={12} /> Gemini Web (Chunks + SRT)
+              <FileText size={12} /> Paste SRT / Split MP3
             </button>
             <button
               className="btn btn-xs"
               onClick={copyMasterBrainMcpPrompt}
-              title="Copy ready-to-paste MCP instruction for Master Brain (Muse AI) to push SRT directly"
+              title="Copy MCP command for Master Brain (Muse AI) to push SRT directly"
             >
               <Copy size={11} /> {copiedMcpPrompt ? 'Copied MCP Cmd!' : 'Master Brain MCP'}
-            </button>
-            <button className="btn btn-xs" disabled={!audio.file || whisperBusy} onClick={runWhisper}>
-              <Cpu size={12} /> {whisperBusy ? whisperStage || 'Aligning...' : 'Phrase-Pause Align'}
-            </button>
-            <button className="btn btn-xs" onClick={() => setRefOpen((v) => !v)}>
-              <FileText size={12} /> {refOpen ? 'Hide Ref' : 'Ref Text'}
             </button>
           </div>
 
@@ -1453,98 +1383,42 @@ export default function V3UnifiedEditor({
           </div>
         </div>
 
-        {/* Inline Gemini API Key Setup for Zero-Click 1-Click AI SRT */}
-        {keyOpen && (
-          <div className="asset-card" style={{ padding: 10, display: 'flex', flexDirection: 'column', gap: 6, borderColor: 'rgba(56, 189, 248, 0.45)' }}>
-            <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
-              <strong style={{ fontSize: 12, color: '#38bdf8' }}>
-                1-Click AI SRT — Gemini API Key {hasGeminiKey ? `(Saved: ${maskedKey})` : '(Not set yet)'}
-              </strong>
-              <a
-                href="https://aistudio.google.com/apikey"
-                target="_blank"
-                rel="noreferrer"
-                style={{ fontSize: 11, color: 'var(--gold)', textDecoration: 'underline' }}
-              >
-                Get Free API Key (Google AI Studio) ↗
-              </a>
-            </div>
-            <div className="row" style={{ gap: 6 }}>
-              <input
-                type="password"
-                className="input"
-                style={{ fontSize: 12, padding: '5px 8px' }}
-                placeholder="AIzaSy..."
-                value={keyInput}
-                onChange={(e) => setKeyInput(e.target.value)}
-              />
-              <button className="btn btn-primary btn-xs" disabled={keySaving || !keyInput.trim()} onClick={saveGeminiApiKey}>
-                {keySaving ? 'Saving...' : 'Save Key'}
-              </button>
-              <button className="btn btn-xs" onClick={() => setKeyOpen(false)}>Close</button>
-            </div>
+        {importOkMsg && (
+          <div style={{ color: '#4ade80', fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
+            <CheckCircle2 size={14} /> {importOkMsg}
+          </div>
+        )}
+        {importErr && !importOpen && (
+          <div style={{ color: '#fca5a5', fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
+            <AlertCircle size={14} /> {importErr}
           </div>
         )}
 
-        {/* Live 1-Click AI SRT Progress Bar */}
-        {aiSrtJob && (aiSrtBusy || aiSrtJob.status === 'done') && (
-          <div className="asset-card" style={{ padding: 8, borderColor: aiSrtJob.status === 'done' ? 'rgba(74, 222, 128, 0.4)' : 'rgba(56, 189, 248, 0.4)' }}>
-            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
-              <span style={{ fontSize: 11.5, color: aiSrtJob.status === 'done' ? '#4ade80' : '#38bdf8' }}>
-                {aiSrtJob.stage}
-              </span>
-              <span style={{ fontSize: 11.5, fontWeight: 700 }}>{aiSrtJob.progress || 0}%</span>
-            </div>
-            <div className="progress-track">
-              <div className="progress-fill" style={{ width: `${aiSrtJob.progress || 0}%` }} />
-            </div>
-          </div>
-        )}
-        {aiSrtErr && (
-          <div style={{ color: '#fca5a5', fontSize: 12, display: 'flex', gap: 6 }}>
-            <AlertCircle size={15} /> {aiSrtErr}
-          </div>
-        )}
-
-        {refOpen && (
-          <textarea
-            className="textarea font-serif-my"
-            rows={4}
-            placeholder="Paste verified Sutta text here for Phrase-Pause Alignment (optional for 1-Click AI SRT)..."
-            value={episode.referenceText || ''}
-            onChange={(e) => onUpdateEpisode(episode.id, { referenceText: e.target.value })}
-          />
-        )}
-
-        {/* Gemini Web Chat Chunk Splitter + Auto-Offset SRT Importer (Zero API Key) */}
+        {/* Gemini Web Chat Helper (Download/Split MP3 + Paste SRT + Append Offset — Zero API) */}
         {importOpen && (
           <div className="asset-card" style={{ padding: 10, display: 'flex', flexDirection: 'column', gap: 10, borderColor: 'rgba(245, 194, 107, 0.35)' }}>
             <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
               <strong style={{ fontSize: 12.5, color: 'var(--gold)' }}>
-                Gemini Web Chat SRT Helper (API မလို / အခမဲ့ — 60+ min ဖိုင်များအတွက် Auto-Split + Offset)
+                Gemini Web Chat SRT Workflow (API မလို / အခမဲ့)
               </strong>
-              <button
-                className="btn btn-primary btn-xs"
-                onClick={() => {
-                  const hasRef = Boolean((episode.referenceText || '').trim());
-                  const p = hasRef
-                    ? `Listen to this uploaded Myanmar/Pali Buddhist chanting MP3 and align EVERY line actually chanted with exact start/end timestamps in seconds (relative to 0.0s of this audio file, max 6s per segment, <= 45 Myanmar chars per line). Return ONLY a valid SRT file or JSON array [{"start": 1.2, "end": 4.5, "text": "..."}]:\n\n${episode.referenceText}`
-                    : `Listen carefully to this uploaded Myanmar/Pali Buddhist chanting MP3 (${episode.burmeseTitle || 'Dhamma Chanting'}) and generate accurate timed subtitles in clean Myanmar Unicode (Pali/Burmese script).\nRules:\n- Transcribe ONLY what is actually chanted.\n- Keep each cue 1.5s–5.5s, max 45 Myanmar characters per line.\n- Timestamps MUST start from 00:00:00,000 relative to this uploaded file.\n- Return ONLY valid .srt format (or JSON array [{"start": 1.2, "end": 4.5, "text": "..."}]) with no extra commentary.`;
-                  navigator.clipboard.writeText(p);
-                  setCopiedPrompt(true);
-                  setTimeout(() => setCopiedPrompt(false), 1800);
-                }}
-              >
-                <Copy size={11} /> {copiedPrompt ? 'Copied Gemini Prompt!' : '1-Click Copy Gemini SRT Prompt'}
-              </button>
+              <div className="row" style={{ gap: 6 }}>
+                {audio.url && (
+                  <a className="btn btn-xs" href={audio.url} download>
+                    <Download size={11} /> Download Full MP3
+                  </a>
+                )}
+                <button className="btn btn-primary btn-xs" onClick={openGeminiWebWithPrompt}>
+                  <Sparkles size={11} /> {copiedPrompt ? 'Copied!' : 'Copy Prompt & Open Gemini'}
+                </button>
+              </div>
             </div>
 
-            {/* Step 1: Split long MP3 into downloadable chunks */}
+            {/* Optional: Split very long MP3 into downloadable chunks */}
             {audio.file && (
               <div style={{ padding: 8, background: 'var(--panel-2)', borderRadius: 6, border: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
                   <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>
-                    <strong>Step 1:</strong> MP3 ({fmtTc(duration)}) ကို Gemini Web Chat ထဲတင်ရန် အပိုင်းခွဲဒေါင်းပါ
+                    <strong>Optional Split:</strong> ဖိုင်ရှည်လွန်းရင် ({fmtTc(duration)}) Gemini Web အတွက် အပိုင်းခွဲဒေါင်းနိုင်ပါတယ်
                   </span>
                   <div className="row" style={{ gap: 6 }}>
                     <select
@@ -1603,11 +1477,11 @@ export default function V3UnifiedEditor({
               </div>
             )}
 
-            {/* Step 2: Paste SRT / JSON with Replace or Append + Auto-Offset */}
+            {/* Paste SRT / JSON OR Upload .srt file with Replace/Append + Offset */}
             <textarea
               className="textarea"
               rows={4}
-              placeholder='Step 2: Gemini Web Chat က ထုတ်ပေးတဲ့ .srt သို့မဟုတ် JSON [{"start": 1.2, "end": 3.5, "text": "..."}] ကို ဒီမှာ Paste ထည့်ပါ...'
+              placeholder='Gemini Web Chat က ထုတ်ပေးတဲ့ .srt ဖိုင်ကို အပေါ်က "Upload .SRT File" နဲ့ တိုက်ရိုက်တင်ပါ — သို့မဟုတ် .srt / JSON text ကို ဒီမှာ Paste ထည့်ပါ...'
               value={importText}
               onChange={(e) => setImportText(e.target.value)}
             />
@@ -1640,54 +1514,10 @@ export default function V3UnifiedEditor({
               <button
                 className="btn btn-primary btn-xs"
                 onClick={() => {
-                  setImportErr('');
-                  const raw = importText.trim().replace(/^```(?:json|srt)?\s*/i, '').replace(/```\s*$/, '').trim();
-                  if (!raw) return;
-                  const offset = Number(importOffsetSec) || 0;
-                  const applyParsed = (incoming) => {
-                    const base = importMode === 'append' ? [...subs] : [];
-                    const merged = [...base, ...incoming].sort((a, b) => a.start - b.start);
-                    setSegments(merged);
-                    setImportText('');
-                    if (importMode === 'replace') setImportOpen(false);
-                  };
                   try {
-                    if (raw.startsWith('[')) {
-                      const arr = JSON.parse(raw);
-                      if (!Array.isArray(arr) || !arr.length) throw new Error('Empty JSON array');
-                      applyParsed(
-                        arr.map((item, i) => ({
-                          id: `imp-${Date.now()}-${i}`,
-                          start: Number((Number(item.start || 0) + offset).toFixed(2)),
-                          end: Number((Number(item.end || 0) + offset).toFixed(2)),
-                          pali: String(item.text ?? item.pali ?? '').trim(),
-                          en: String(item.en || '').trim(),
-                        }))
-                      );
-                    } else if (raw.includes('-->')) {
-                      const toSec = (t) => {
-                        const m = t.trim().match(/(\d+):(\d+):(\d+)[,.](\d+)/);
-                        if (!m) return 0;
-                        return +m[1] * 3600 + +m[2] * 60 + +m[3] + +m[4].padEnd(3, '0').slice(0, 3) / 1000;
-                      };
-                      const parsed = [];
-                      for (const blk of raw.replace(/\r/g, '').split(/\n\n+/)) {
-                        const ls = blk.split('\n').map((l) => l.trim()).filter(Boolean);
-                        const ti = ls.findIndex((l) => l.includes('-->'));
-                        if (ti === -1) continue;
-                        const [a, b] = ls[ti].split('-->');
-                        parsed.push({
-                          id: `srt-${Date.now()}-${parsed.length}`,
-                          start: Number((toSec(a) + offset).toFixed(2)),
-                          end: Number((toSec(b) + offset).toFixed(2)),
-                          pali: ls.slice(ti + 1).join(' '),
-                          en: '',
-                        });
-                      }
-                      if (!parsed.length) throw new Error('No SRT cues found');
-                      applyParsed(parsed);
-                    } else {
-                      throw new Error('Paste valid JSON array [...] or SRT format');
+                    if (parseAndLoadSrtOrJson(importText, importMode, importOffsetSec)) {
+                      setImportText('');
+                      if (importMode === 'replace') setImportOpen(false);
                     }
                   } catch (e) {
                     setImportErr(e.message);
@@ -1700,12 +1530,6 @@ export default function V3UnifiedEditor({
                 Close
               </button>
             </div>
-          </div>
-        )}
-
-        {whisperErr && (
-          <div style={{ color: '#fca5a5', fontSize: 12, display: 'flex', gap: 6 }}>
-            <AlertCircle size={15} /> {whisperErr}
           </div>
         )}
 
