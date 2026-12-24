@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { spawn } from 'child_process';
 
 /**
  * Parse either a JSON array `[{"start": 1.2, "end": 4.5, "text": "..."}]`
@@ -250,20 +251,53 @@ async function callGeminiAudioSrt({
   throw lastErr || new Error('All Gemini models failed.');
 }
 
+async function detectSilenceBoundaries(audioPath, ffmpegBin = 'ffmpeg') {
+  return new Promise((resolve) => {
+    const proc = spawn(
+      ffmpegBin,
+      ['-i', audioPath, '-af', 'silencedetect=noise=-32dB:d=0.18', '-f', 'null', '-'],
+      { windowsHide: true }
+    );
+    let stderr = '';
+    proc.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    proc.on('close', () => {
+      const starts = [...stderr.matchAll(/silence_start:\s*([0-9.]+)/g)].map((m) => Number(m[1]));
+      const ends = [...stderr.matchAll(/silence_end:\s*([0-9.]+)/g)].map((m) => Number(m[1]));
+      resolve({ starts, ends });
+    });
+    proc.on('error', () => resolve({ starts: [], ends: [] }));
+  });
+}
+
+function snapToNearest(val, candidates, maxDelta = 0.85) {
+  let best = val;
+  let bestDiff = maxDelta;
+  for (const c of candidates) {
+    const d = Math.abs(c - val);
+    if (d < bestDiff) {
+      bestDiff = d;
+      best = c;
+    }
+  }
+  return Number(best.toFixed(2));
+}
+
 /**
  * Full zero-click AI SRT pipeline:
- * 1. Splits long MP3 into 6-min mono 64kbps chunks (small payload, accurate timestamps, no output truncation)
- * 2. Sends each chunk to Gemini Audio REST API
- * 3. Offsets, merges, validates, and returns clean segments [{id, start, end, pali, en}]
+ * 1. Splits long MP3 into 2-min mono 64kbps chunks (resets clock every 120s so drift NEVER accumulates!)
+ * 2. Sends each chunk to Gemini 3.5 Flash / Flash-Lite Audio REST API
+ * 3. Snaps cue start/end timestamps to real FFmpeg acoustic silence boundaries (+/-0.85s)
+ * 4. Offsets, merges, validates, and returns clean segments [{id, start, end, pali, en}]
  */
 export async function generateAiSrtForAudio({
   audioPath,
   apiKey,
   referenceText = '',
   title = '',
-  chunkMinutes = 6,
+  chunkMinutes = 2,
   runFfmpeg,
   probeDuration,
+  ffmpegBin = 'ffmpeg',
   tempDir,
   onProgress,
 }) {
@@ -273,18 +307,22 @@ export async function generateAiSrtForAudio({
 
   const workDir = path.join(tempDir, `aisrt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
   try {
-    onProgress?.(5, 'Splitting audio into AI-ready chunks...');
-    const { totalDur, chunks } = await splitAudioIntoChunks({
-      audioPath,
-      outDir: workDir,
-      chunkMinutes,
-      runFfmpeg,
-      probeDuration,
-      bitrate: '64k',
-      sampleRate: 24000,
-      channels: 1,
-      prefix: 'aisrt',
-    });
+    onProgress?.(4, 'Analyzing acoustic pauses & splitting into 2-min drift-free chunks...');
+    const [silences, splitRes] = await Promise.all([
+      detectSilenceBoundaries(audioPath, ffmpegBin),
+      splitAudioIntoChunks({
+        audioPath,
+        outDir: workDir,
+        chunkMinutes,
+        runFfmpeg,
+        probeDuration,
+        bitrate: '64k',
+        sampleRate: 24000,
+        channels: 1,
+        prefix: 'aisrt',
+      }),
+    ]);
+    const { totalDur, chunks } = splitRes;
 
     const allSegments = [];
     let modelUsed = '';
@@ -306,12 +344,13 @@ export async function generateAiSrtForAudio({
             : '';
 
       const prompt = [
-        'Listen carefully to this Myanmar/Pali Buddhist chanting audio and generate accurate timed subtitles.',
-        'Rules:',
-        '- Transcribe ONLY what is actually spoken/chanted in this audio clip in clean Myanmar Unicode (Pali/Burmese script).',
-        '- Keep each subtitle segment concise (1-2 short phrases, <= 45 Myanmar characters, duration 1.5s to 5.5s).',
-        '- Timestamps MUST be relative to the START of THIS audio clip (0.0 to ' + ch.durationSec.toFixed(1) + ' seconds).',
-        '- Return ONLY a valid JSON array with no markdown or extra commentary:',
+        'Listen carefully to this short Myanmar/Pali Buddhist chanting clip and generate EVERY spoken/chanted line with EXACT acoustic timestamps.',
+        'Strict Rules:',
+        '- Transcribe EVERY SINGLE line chanted from 0.0s to ' + ch.durationSec.toFixed(1) + 's. Do NOT skip or summarize any lines.',
+        '- Use clean Myanmar Unicode (Pali/Burmese script).',
+        '- Keep each cue 1.5s to 5.5s (<= 45 Myanmar characters per line).',
+        '- Timestamps MUST be exact seconds relative to THIS clip start (0.0 to ' + ch.durationSec.toFixed(1) + ').',
+        '- Return ONLY a valid JSON array with no markdown:',
         '[{"start": 1.2, "end": 4.4, "text": "နမော တဿ ဘဂဝတော အရဟတော သမ္မာသမ္ဗုဒ္ဓဿ"}]',
         refHint,
       ].join('\n');
@@ -322,19 +361,25 @@ export async function generateAiSrtForAudio({
       allSegments.push(...segs);
     }
 
-    // Sort by start time and ensure monotonic non-overlapping cues
+    // Sort by start time, snap to real acoustic pauses (+/-0.85s), and ensure non-overlapping cues
     allSegments.sort((a, b) => a.start - b.start);
     const cleaned = [];
     for (const s of allSegments) {
       if (!s.pali) continue;
+      let st = silences.ends.length ? snapToNearest(s.start, silences.ends, 0.85) : s.start;
+      let en = silences.starts.length ? snapToNearest(s.end, silences.starts, 0.85) : s.end;
+      if (en <= st + 0.35) {
+        st = s.start;
+        en = s.end;
+      }
       if (cleaned.length > 0) {
         const prev = cleaned[cleaned.length - 1];
-        if (s.start < prev.end) {
-          prev.end = Number(Math.max(prev.start + 0.2, s.start).toFixed(2));
+        if (st < prev.end) {
+          prev.end = Number(Math.max(prev.start + 0.25, st).toFixed(2));
         }
       }
-      if (s.end > s.start + 0.1) {
-        cleaned.push(s);
+      if (en > st + 0.15) {
+        cleaned.push({ ...s, start: st, end: en });
       }
     }
 

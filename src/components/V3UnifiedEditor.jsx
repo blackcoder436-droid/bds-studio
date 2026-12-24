@@ -44,6 +44,7 @@ export default function V3UnifiedEditor({
   const [peaks, setPeaks] = useState([]);
   const [currentTime, setCurrentTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [playbackSpeed, setPlaybackSpeed] = useState(1);
 
   const [importOpen, setImportOpen] = useState(false);
   const [importText, setImportText] = useState('');
@@ -158,7 +159,7 @@ export default function V3UnifiedEditor({
           episodeId: episode.id,
           referenceText: (episode.referenceText || '').trim(),
           title: episode.burmeseTitle || '',
-          chunkMinutes: 6,
+          chunkMinutes: 2,
         }),
       });
       const d = await resp.json();
@@ -606,8 +607,33 @@ export default function V3UnifiedEditor({
     setCurrentTime(t);
     if (audioRef.current) {
       audioRef.current.currentTime = t;
+      audioRef.current.playbackRate = playbackSpeed;
       if (autoPlay) audioRef.current.play().catch(() => {});
     }
+  };
+
+  const changePlaybackSpeed = (spd) => {
+    setPlaybackSpeed(spd);
+    if (audioRef.current) audioRef.current.playbackRate = spd;
+  };
+
+  const qaStats = useMemo(() => {
+    if (!subs.length) return { coveragePct: 0, warnIndices: [], lastEnd: 0 };
+    const warnIndices = [];
+    for (let i = 0; i < subs.length; i++) {
+      const segDur = (subs[i].end || 0) - (subs[i].start || 0);
+      const prevGap = i > 0 ? (subs[i].start || 0) - (subs[i - 1].end || 0) : 0;
+      if (segDur > 6.0 || prevGap > 3.0) warnIndices.push(i);
+    }
+    const lastEnd = subs[subs.length - 1]?.end || 0;
+    const coveragePct = Math.min(100, Math.round((lastEnd / Math.max(1, duration)) * 100));
+    return { coveragePct, warnIndices, lastEnd };
+  }, [subs, duration]);
+
+  const jumpNextWarning = () => {
+    if (!qaStats.warnIndices.length) return;
+    const nextIdx = qaStats.warnIndices.find((i) => (subs[i]?.start || 0) > currentTime + 0.5) ?? qaStats.warnIndices[0];
+    seekAndPlay(subs[nextIdx].start, true);
   };
 
   const togglePlay = () => {
@@ -779,10 +805,21 @@ export default function V3UnifiedEditor({
         <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div className="row" style={{ justifyContent: 'space-between' }}>
             <strong style={{ fontSize: 13, color: 'var(--gold)' }}>16:9 Live Preview (Animation + Subtitle)</strong>
-            <div className="row">
+            <div className="row" style={{ gap: 5 }}>
               <button className="btn btn-xs" onClick={togglePlay} disabled={!audio.url}>
                 {isPlaying ? <Pause size={12} /> : <Play size={12} />} {fmtTc(currentTime)} / {fmtTc(duration)}
               </button>
+              {[1, 1.5, 2].map((spd) => (
+                <button
+                  key={spd}
+                  className={`btn btn-xs ${playbackSpeed === spd ? 'btn-primary' : ''}`}
+                  style={{ padding: '3px 6px', fontSize: 10.5 }}
+                  onClick={() => changePlaybackSpeed(spd)}
+                  title={`Play audio at ${spd}x speed for fast QA check`}
+                >
+                  {spd}x
+                </button>
+              ))}
               <button className="btn btn-primary btn-xs" onClick={verifyBurnInFrame} disabled={burnBusy}>
                 <Eye size={12} /> {burnBusy ? 'Checking...' : 'Verify Burn-in Frame'}
               </button>
@@ -1690,6 +1727,59 @@ export default function V3UnifiedEditor({
               <button className="btn btn-xs" onClick={() => setImportOpen(false)}>
                 Close
               </button>
+            </div>
+          </div>
+        )}
+
+        {/* Fast 5-Point Spot-Check + Auto-QA Health Strip (Verify 1-hour video in 30s!) */}
+        {subs.length > 0 && (
+          <div
+            className="row"
+            style={{
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: 6,
+              padding: '6px 10px',
+              background: 'var(--panel-2)',
+              borderRadius: 6,
+              border: '1px solid var(--border)',
+              fontSize: 11.5,
+            }}
+          >
+            <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+              <span style={{ color: 'var(--gold)', fontWeight: 700 }}>Quick Spot-Check:</span>
+              {[
+                { label: 'Start', pct: 0.01 },
+                { label: '25%', pct: 0.25 },
+                { label: '50%', pct: 0.5 },
+                { label: '75%', pct: 0.75 },
+                { label: 'End', pct: 0.96 },
+              ].map((pt) => (
+                <button
+                  key={pt.label}
+                  className="btn btn-xs"
+                  style={{ padding: '2px 7px', fontSize: 11 }}
+                  onClick={() => seekAndPlay(duration * pt.pct, true)}
+                >
+                  ▶ {pt.label} ({fmtTc(duration * pt.pct)})
+                </button>
+              ))}
+            </div>
+            <div className="row" style={{ gap: 6 }}>
+              <span className={`pill ${qaStats.coveragePct >= 90 ? 'ok' : ''}`} style={{ fontSize: 10.5 }}>
+                Coverage: {qaStats.coveragePct}% (ends {fmtTc(qaStats.lastEnd)})
+              </span>
+              {qaStats.warnIndices.length > 0 ? (
+                <button
+                  className="btn btn-xs"
+                  style={{ borderColor: '#ef4444', color: '#fca5a5', padding: '2px 8px', fontSize: 11 }}
+                  onClick={jumpNextWarning}
+                >
+                  ⚠ {qaStats.warnIndices.length} Warnings — Jump Next
+                </button>
+              ) : (
+                <span className="pill ok" style={{ fontSize: 10.5 }}>✅ 0 Timing Warnings</span>
+              )}
             </div>
           </div>
         )}

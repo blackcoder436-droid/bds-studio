@@ -1889,7 +1889,7 @@ app.post('/api/ai/generate-srt', async (req, res) => {
     const episodeId = String(req.body?.episodeId || '').trim();
     const referenceText = String(req.body?.referenceText || '').trim();
     const title = String(req.body?.title || '').trim();
-    const chunkMinutes = Math.max(3, Math.min(12, Number(req.body?.chunkMinutes) || 6));
+    const chunkMinutes = Math.max(1, Math.min(12, Number(req.body?.chunkMinutes) || 2));
 
     if (!audioFile) return res.status(400).json({ error: 'audioFile is required' });
     const srcPath = path.join(UPLOADS_DIR, audioFile);
@@ -1927,6 +1927,7 @@ app.post('/api/ai/generate-srt', async (req, res) => {
           chunkMinutes,
           runFfmpeg,
           probeDuration,
+          ffmpegBin: ffmpegPath || 'ffmpeg',
           tempDir: OUTPUTS_DIR,
           onProgress: (pct, stage) => {
             jobState.progress = pct;
