@@ -23,6 +23,10 @@ import {
   Sliders,
   ListVideo,
   Wand2,
+  SkipBack,
+  SkipForward,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 
 function fmtTc(sec) {
@@ -43,6 +47,7 @@ export default function V3UnifiedEditor({
   onOpenPublish,
 }) {
   const audioRef = useRef(null);
+  const videoRef = useRef(null);
   const waveRef = useRef(null);
   const subRowRefs = useRef({});
 
@@ -54,6 +59,8 @@ export default function V3UnifiedEditor({
   const [currentTime, setCurrentTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
+  const [volume, setVolume] = useState(1);
+  const [isMuted, setIsMuted] = useState(false);
 
   const [importOpen, setImportOpen] = useState(false);
   const [importText, setImportText] = useState('');
@@ -647,8 +654,17 @@ export default function V3UnifiedEditor({
     const a = audioRef.current;
     if (!a) return;
     const onTime = () => setCurrentTime(a.currentTime);
-    const onPlay = () => setIsPlaying(true);
-    const onPause = () => setIsPlaying(false);
+    const onPlay = () => {
+      setIsPlaying(true);
+      if (videoRef.current) {
+        videoRef.current.playbackRate = (anim.speed || 1.0) * playbackSpeed;
+        videoRef.current.play().catch(() => {});
+      }
+    };
+    const onPause = () => {
+      setIsPlaying(false);
+      if (videoRef.current) videoRef.current.pause();
+    };
     a.addEventListener('timeupdate', onTime);
     a.addEventListener('play', onPlay);
     a.addEventListener('pause', onPause);
@@ -659,7 +675,41 @@ export default function V3UnifiedEditor({
       a.removeEventListener('pause', onPause);
       a.removeEventListener('ended', onPause);
     };
-  }, [audio.url]);
+  }, [audio.url, anim.speed, playbackSpeed]);
+
+  // 60fps precision clock while playing so subtitle timing on the video player has zero 250ms lag!
+  useEffect(() => {
+    if (!isPlaying) return;
+    let rafId = 0;
+    const tick = () => {
+      if (audioRef.current) {
+        setCurrentTime(audioRef.current.currentTime);
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying]);
+
+  // Keyboard shortcuts for fast video checking: Space = Play/Pause, Left/Right = -5s/+5s
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      const tag = (e.target?.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        togglePlay();
+      } else if (e.code === 'ArrowLeft') {
+        e.preventDefault();
+        seekAndPlay(Math.max(0, currentTime - 5), isPlaying);
+      } else if (e.code === 'ArrowRight') {
+        e.preventDefault();
+        seekAndPlay(Math.min(duration, currentTime + 5), isPlaying);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [currentTime, isPlaying, duration]);
 
   const activeIdx = useMemo(
     () => subs.findIndex((s) => currentTime >= s.start && currentTime <= s.end),
@@ -667,7 +717,7 @@ export default function V3UnifiedEditor({
   );
   const activeSub = activeIdx >= 0 ? subs[activeIdx] : null;
 
-  // Keep subtitle visible during tiny breath gaps (<1.2s) or when paused near a cue so Preview never flickers blank!
+  // Strictly show exact activeSub when playing so you see true sync; when paused, also know nearest cue for editing
   const nearestIdx = useMemo(() => {
     if (activeIdx >= 0) return activeIdx;
     if (!subs.length) return -1;
@@ -681,11 +731,10 @@ export default function V3UnifiedEditor({
         best = i;
       }
     }
-    if (best >= 0 && (!isPlaying || bestDist <= 1.25)) return best;
-    return -1;
-  }, [activeIdx, subs, currentTime, isPlaying]);
+    return best;
+  }, [activeIdx, subs, currentTime]);
 
-  const displaySub = activeSub || (nearestIdx >= 0 ? subs[nearestIdx] : null);
+  const displaySub = activeSub;
   const displayIdx = activeIdx >= 0 ? activeIdx : nearestIdx;
 
   // Auto-scroll active subtitle row into view inside the right panel while playing or seeking!
@@ -728,11 +777,45 @@ export default function V3UnifiedEditor({
       audioRef.current.playbackRate = playbackSpeed;
       if (autoPlay) audioRef.current.play().catch(() => {});
     }
+    if (videoRef.current && videoRef.current.duration > 0) {
+      videoRef.current.currentTime = t % videoRef.current.duration;
+      videoRef.current.playbackRate = (anim.speed || 1.0) * playbackSpeed;
+      if (autoPlay) videoRef.current.play().catch(() => {});
+    }
   };
 
   const changePlaybackSpeed = (spd) => {
     setPlaybackSpeed(spd);
     if (audioRef.current) audioRef.current.playbackRate = spd;
+    if (videoRef.current) videoRef.current.playbackRate = (anim.speed || 1.0) * spd;
+  };
+
+  const changeVolume = (v) => {
+    const nv = Math.max(0, Math.min(1, v));
+    setVolume(nv);
+    setIsMuted(nv === 0);
+    if (audioRef.current) {
+      audioRef.current.volume = nv;
+      audioRef.current.muted = nv === 0;
+    }
+  };
+
+  const toggleMute = () => {
+    const next = !isMuted;
+    setIsMuted(next);
+    if (audioRef.current) audioRef.current.muted = next;
+  };
+
+  const snapCueBoundaryHere = (which) => {
+    if (displayIdx < 0 || !subs[displayIdx]) return;
+    const t = Number(currentTime.toFixed(2));
+    setSegments(
+      subs.map((x, i) => {
+        if (i !== displayIdx) return x;
+        if (which === 'start') return { ...x, start: Math.min(t, Math.max(0, x.end - 0.3)) };
+        return { ...x, end: Math.max(t, x.start + 0.3) };
+      })
+    );
   };
 
   const qaStats = useMemo(() => {
@@ -922,31 +1005,19 @@ export default function V3UnifiedEditor({
         {/* LEFT COLUMN: Sticky 16:9 Live Preview + Active Cue + Waveform + Quick Spot-Check */}
         <div className="v3-preview-col">
           <div className="v3-video-sticky-mobile">
-            <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: 8 }}>
               <div className="row" style={{ justifyContent: 'space-between', gap: 6 }}>
-                <strong style={{ fontSize: 12.5, color: 'var(--gold)' }}>16:9 Live Preview</strong>
-                <div className="row" style={{ gap: 4 }}>
-                  <button className="btn btn-primary btn-xs" onClick={togglePlay} disabled={!audio.url}>
-                    {isPlaying ? <Pause size={12} /> : <Play size={12} />} {fmtTc(currentTime)} / {fmtTc(duration)}
-                  </button>
-                  {[1, 1.5, 2].map((spd) => (
-                    <button
-                      key={spd}
-                      className={`btn btn-xs ${playbackSpeed === spd ? 'btn-primary' : ''}`}
-                      style={{ padding: '3px 6px', fontSize: 10.5 }}
-                      onClick={() => changePlaybackSpeed(spd)}
-                      title={`Play audio at ${spd}x speed`}
-                    >
-                      {spd}x
-                    </button>
-                  ))}
-                  <button className="btn btn-xs" onClick={verifyBurnInFrame} disabled={burnBusy}>
-                    <Eye size={12} /> {burnBusy ? '...' : 'Verify Frame'}
-                  </button>
-                </div>
+                <strong style={{ fontSize: 12.5, color: 'var(--gold)' }}>
+                  Synced Video Player (Click Video / Space = Play-Pause)
+                </strong>
+                <button className="btn btn-xs" onClick={verifyBurnInFrame} disabled={burnBusy}>
+                  <Eye size={12} /> {burnBusy ? '...' : 'Verify Burn-in Frame'}
+                </button>
               </div>
 
+              {/* Real Interactive 16:9 Video Player Stage */}
               <div
+                onClick={togglePlay}
                 style={{
                   position: 'relative',
                   width: '100%',
@@ -955,21 +1026,52 @@ export default function V3UnifiedEditor({
                   borderRadius: 8,
                   overflow: 'hidden',
                   border: '1px solid var(--border)',
+                  cursor: 'pointer',
+                  userSelect: 'none',
                 }}
               >
                 {anim.url && (
                   <video
                     key={anim.url}
+                    ref={videoRef}
                     src={anim.url}
-                    autoPlay
                     loop
                     muted
                     playsInline
-                    ref={(el) => {
-                      if (el) el.playbackRate = anim.speed || 1.0;
-                    }}
-                    style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                    preload="auto"
+                    style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
                   />
+                )}
+
+                {/* Center Play Badge when Paused */}
+                {!isPlaying && (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      inset: 0,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      background: 'rgba(0, 0, 0, 0.22)',
+                      pointerEvents: 'none',
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: 54,
+                        height: 54,
+                        borderRadius: '50%',
+                        background: 'rgba(6, 182, 212, 0.85)',
+                        color: '#fff',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        boxShadow: '0 8px 28px rgba(0,0,0,0.55)',
+                      }}
+                    >
+                      <Play size={24} style={{ marginLeft: 3 }} />
+                    </div>
+                  </div>
                 )}
 
                 {displaySub?.pali && (
@@ -1020,22 +1122,91 @@ export default function V3UnifiedEditor({
             )}
               </div>
 
-              {/* Live Active Subtitle Status Bar */}
+              {/* Built-in Pro Video Player Scrubber & Transport Bar */}
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                  padding: '6px 8px',
+                  background: '#0c0c12',
+                  borderRadius: 7,
+                  border: '1px solid var(--border)',
+                }}
+              >
+                <input
+                  type="range"
+                  min={0}
+                  max={Math.max(1, duration)}
+                  step={0.1}
+                  value={Math.min(duration, currentTime)}
+                  onChange={(e) => seekAndPlay(parseFloat(e.target.value) || 0, isPlaying)}
+                  style={{ width: '100%', accentColor: '#22d3ee', cursor: 'pointer', margin: 0 }}
+                />
+                <div className="row" style={{ justifyContent: 'space-between', gap: 6 }}>
+                  <div className="row" style={{ gap: 4 }}>
+                    <button className="btn btn-primary btn-xs" onClick={togglePlay} disabled={!audio.url} title="Play / Pause (Space)">
+                      {isPlaying ? <Pause size={12} /> : <Play size={12} />}
+                    </button>
+                    <button className="btn btn-xs" onClick={() => seekAndPlay(Math.max(0, currentTime - 5), isPlaying)} title="Back 5s (←)">
+                      <SkipBack size={11} /> -5s
+                    </button>
+                    <button className="btn btn-xs" onClick={() => seekAndPlay(Math.min(duration, currentTime + 5), isPlaying)} title="Forward 5s (→)">
+                      +5s <SkipForward size={11} />
+                    </button>
+                    <span style={{ fontSize: 11.5, fontFamily: 'monospace', color: 'var(--text)', marginLeft: 4 }}>
+                      {fmtTc(currentTime)} / {fmtTc(duration)}
+                    </span>
+                  </div>
+
+                  <div className="row" style={{ gap: 4 }}>
+                    <button className="btn btn-xs" onClick={toggleMute} title="Mute / Unmute" style={{ padding: '3px 6px' }}>
+                      {isMuted ? <VolumeX size={12} /> : <Volume2 size={12} />}
+                    </button>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={isMuted ? 0 : volume}
+                      onChange={(e) => changeVolume(parseFloat(e.target.value))}
+                      style={{ width: 54, accentColor: '#f5c26b' }}
+                    />
+                    {[1, 1.5, 2].map((spd) => (
+                      <button
+                        key={spd}
+                        className={`btn btn-xs ${playbackSpeed === spd ? 'btn-primary' : ''}`}
+                        style={{ padding: '2px 6px', fontSize: 10.5 }}
+                        onClick={() => changePlaybackSpeed(spd)}
+                      >
+                        {spd}x
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Live Active Cue + Instant Start/End Sync Buttons */}
               <div
                 style={{
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
-                  gap: 8,
+                  gap: 6,
                   padding: '5px 8px',
                   background: 'var(--panel-2)',
                   borderRadius: 6,
-                  border: '1px solid var(--border)',
+                  border: `1px solid ${activeIdx >= 0 ? 'rgba(74, 222, 128, 0.35)' : 'var(--border)'}`,
                   fontSize: 11.5,
+                  flexWrap: 'wrap',
                 }}
               >
                 <span style={{ color: activeIdx >= 0 ? '#4ade80' : 'var(--gold)', fontWeight: 700, whiteSpace: 'nowrap' }}>
-                  {displayIdx >= 0 ? `#${displayIdx + 1} (${fmtTc(displaySub.start)} – ${fmtTc(displaySub.end)})` : 'No Cue'}
+                  {activeIdx >= 0
+                    ? `LIVE #${activeIdx + 1} (${fmtTc(activeSub.start)}–${fmtTc(activeSub.end)})`
+                    : displayIdx >= 0
+                      ? `GAP (nearest #${displayIdx + 1})`
+                      : 'No Cue'}
                 </span>
                 <span
                   className="font-serif-my"
@@ -1045,10 +1216,31 @@ export default function V3UnifiedEditor({
                     textOverflow: 'ellipsis',
                     whiteSpace: 'nowrap',
                     flex: 1,
+                    minWidth: 120,
                   }}
                 >
-                  {displaySub?.pali || 'Waveform ကို နှိပ်ပြီး နားထောင်စစ်ဆေးပါ'}
+                  {activeSub?.pali || (displayIdx >= 0 ? `(Pause/Gap) ${subs[displayIdx]?.pali || ''}` : 'Play နှိပ်ပြီး စစ်ဆေးပါ')}
                 </span>
+                {displayIdx >= 0 && (
+                  <div className="row" style={{ gap: 4 }}>
+                    <button
+                      className="btn btn-xs"
+                      style={{ padding: '2px 6px', fontSize: 10.5 }}
+                      onClick={() => snapCueBoundaryHere('start')}
+                      title={`Set #${displayIdx + 1} start time to current playhead (${fmtTc(currentTime)})`}
+                    >
+                      Set Start
+                    </button>
+                    <button
+                      className="btn btn-xs"
+                      style={{ padding: '2px 6px', fontSize: 10.5 }}
+                      onClick={() => snapCueBoundaryHere('end')}
+                      title={`Set #${displayIdx + 1} end time to current playhead (${fmtTc(currentTime)})`}
+                    >
+                      Set End
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           </div>
