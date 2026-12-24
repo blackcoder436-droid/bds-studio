@@ -19,6 +19,9 @@ import {
   Copy,
   ExternalLink,
   KeyRound,
+  Search,
+  Sliders,
+  ListVideo,
 } from 'lucide-react';
 
 function fmtTc(sec) {
@@ -40,6 +43,11 @@ export default function V3UnifiedEditor({
 }) {
   const audioRef = useRef(null);
   const waveRef = useRef(null);
+  const subRowRefs = useRef({});
+
+  const [rightTab, setRightTab] = useState('subtitles'); // 'subtitles' | 'style' | 'export'
+  const [autoFollow, setAutoFollow] = useState(true);
+  const [subSearch, setSubSearch] = useState('');
 
   const [peaks, setPeaks] = useState([]);
   const [currentTime, setCurrentTime] = useState(0);
@@ -590,6 +598,47 @@ export default function V3UnifiedEditor({
   );
   const activeSub = activeIdx >= 0 ? subs[activeIdx] : null;
 
+  // Keep subtitle visible during tiny breath gaps (<1.2s) or when paused near a cue so Preview never flickers blank!
+  const nearestIdx = useMemo(() => {
+    if (activeIdx >= 0) return activeIdx;
+    if (!subs.length) return -1;
+    let best = -1;
+    let bestDist = Infinity;
+    for (let i = 0; i < subs.length; i++) {
+      const s = subs[i];
+      const d = currentTime < s.start ? s.start - currentTime : currentTime > s.end ? currentTime - s.end : 0;
+      if (d < bestDist) {
+        bestDist = d;
+        best = i;
+      }
+    }
+    if (best >= 0 && (!isPlaying || bestDist <= 1.25)) return best;
+    return -1;
+  }, [activeIdx, subs, currentTime, isPlaying]);
+
+  const displaySub = activeSub || (nearestIdx >= 0 ? subs[nearestIdx] : null);
+  const displayIdx = activeIdx >= 0 ? activeIdx : nearestIdx;
+
+  // Auto-scroll active subtitle row into view inside the right panel while playing or seeking!
+  useEffect(() => {
+    if (!autoFollow || rightTab !== 'subtitles' || displayIdx < 0) return;
+    const el = subRowRefs.current[displayIdx];
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [displayIdx, autoFollow, rightTab]);
+
+  const filteredSubs = useMemo(() => {
+    const q = subSearch.trim().toLowerCase();
+    return subs
+      .map((s, idx) => ({ s, idx }))
+      .filter(({ s, idx }) => {
+        if (!q) return true;
+        if (q.startsWith('#') && String(idx + 1) === q.slice(1)) return true;
+        return String(idx + 1).includes(q) || String(s.pali || '').toLowerCase().includes(q);
+      });
+  }, [subs, subSearch]);
+
   const setSegments = (next) => {
     onUpdateEpisode(episode.id, {
       subtitles: { ...episode.subtitles, status: next.length ? 'ready' : 'pending', segments: next, style: subStyle },
@@ -775,16 +824,16 @@ export default function V3UnifiedEditor({
   };
 
   return (
-    <div className="hub-page" style={{ padding: '12px 18px' }}>
+    <div className="v3-editor-page">
       {audio.url && <audio ref={audioRef} src={audio.url} preload="auto" />}
 
       {/* Top Episode Header */}
-      <div className="row" style={{ justifyContent: 'space-between', marginBottom: 12 }}>
-        <div className="row">
+      <div className="row" style={{ justifyContent: 'space-between', flexShrink: 0 }}>
+        <div className="row" style={{ gap: 6 }}>
           <button className="btn btn-xs" onClick={onBackToQueue}>
             <ArrowLeft size={13} /> Queue
           </button>
-          <strong className="font-serif-my" style={{ fontSize: 15, color: 'var(--gold)' }}>
+          <strong className="font-serif-my" style={{ fontSize: 14.5, color: 'var(--gold)' }}>
             3-in-1 Editor — {episode.burmeseTitle}
           </strong>
           <span className={`pill ${anim.status === 'approved' ? 'ok' : ''}`}>Anim: {anim.status || 'pending'}</span>
@@ -799,61 +848,63 @@ export default function V3UnifiedEditor({
         </button>
       </div>
 
-      {/* TOP HALF: 16:9 Live Preview + Animation/MP3 Sync & Export Controls */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1.15fr 0.85fr', gap: 14, marginBottom: 14, alignItems: 'start' }}>
-        {/* Left: 16:9 Monitor + HarfBuzz Burn-in Check */}
-        <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <div className="row" style={{ justifyContent: 'space-between' }}>
-            <strong style={{ fontSize: 13, color: 'var(--gold)' }}>16:9 Live Preview (Animation + Subtitle)</strong>
-            <div className="row" style={{ gap: 5 }}>
-              <button className="btn btn-xs" onClick={togglePlay} disabled={!audio.url}>
-                {isPlaying ? <Pause size={12} /> : <Play size={12} />} {fmtTc(currentTime)} / {fmtTc(duration)}
-              </button>
-              {[1, 1.5, 2].map((spd) => (
-                <button
-                  key={spd}
-                  className={`btn btn-xs ${playbackSpeed === spd ? 'btn-primary' : ''}`}
-                  style={{ padding: '3px 6px', fontSize: 10.5 }}
-                  onClick={() => changePlaybackSpeed(spd)}
-                  title={`Play audio at ${spd}x speed for fast QA check`}
-                >
-                  {spd}x
-                </button>
-              ))}
-              <button className="btn btn-primary btn-xs" onClick={verifyBurnInFrame} disabled={burnBusy}>
-                <Eye size={12} /> {burnBusy ? 'Checking...' : 'Verify Burn-in Frame'}
-              </button>
-            </div>
-          </div>
+      {/* PRO SPLIT-SCREEN (Desktop) + STICKY VIDEO (Mobile) */}
+      <div className="v3-editor-shell">
+        {/* LEFT COLUMN: Sticky 16:9 Live Preview + Active Cue + Waveform + Quick Spot-Check */}
+        <div className="v3-preview-col">
+          <div className="v3-video-sticky-mobile">
+            <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div className="row" style={{ justifyContent: 'space-between', gap: 6 }}>
+                <strong style={{ fontSize: 12.5, color: 'var(--gold)' }}>16:9 Live Preview</strong>
+                <div className="row" style={{ gap: 4 }}>
+                  <button className="btn btn-primary btn-xs" onClick={togglePlay} disabled={!audio.url}>
+                    {isPlaying ? <Pause size={12} /> : <Play size={12} />} {fmtTc(currentTime)} / {fmtTc(duration)}
+                  </button>
+                  {[1, 1.5, 2].map((spd) => (
+                    <button
+                      key={spd}
+                      className={`btn btn-xs ${playbackSpeed === spd ? 'btn-primary' : ''}`}
+                      style={{ padding: '3px 6px', fontSize: 10.5 }}
+                      onClick={() => changePlaybackSpeed(spd)}
+                      title={`Play audio at ${spd}x speed`}
+                    >
+                      {spd}x
+                    </button>
+                  ))}
+                  <button className="btn btn-xs" onClick={verifyBurnInFrame} disabled={burnBusy}>
+                    <Eye size={12} /> {burnBusy ? '...' : 'Verify Frame'}
+                  </button>
+                </div>
+              </div>
 
-          <div
-            style={{
-              position: 'relative',
-              width: '100%',
-              aspectRatio: '16 / 9',
-              background: '#000',
-              borderRadius: 8,
-              overflow: 'hidden',
-              border: '1px solid var(--border)',
-            }}
-          >
-            {anim.url && (
-              <video
-                key={anim.url}
-                src={anim.url}
-                autoPlay
-                loop
-                muted
-                playsInline
-                ref={(el) => {
-                  if (el) el.playbackRate = anim.speed || 1.0;
-                }}
-                style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-              />
-            )}
-
-            {(activeSub?.pali || (!isPlaying && currentTime === 0 ? subs[0]?.pali : '')) && (
               <div
+                style={{
+                  position: 'relative',
+                  width: '100%',
+                  aspectRatio: '16 / 9',
+                  background: '#000',
+                  borderRadius: 8,
+                  overflow: 'hidden',
+                  border: '1px solid var(--border)',
+                }}
+              >
+                {anim.url && (
+                  <video
+                    key={anim.url}
+                    src={anim.url}
+                    autoPlay
+                    loop
+                    muted
+                    playsInline
+                    ref={(el) => {
+                      if (el) el.playbackRate = anim.speed || 1.0;
+                    }}
+                    style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                  />
+                )}
+
+                {displaySub?.pali && (
+                  <div
                 style={{
                   position: 'absolute',
                   left: 0,
@@ -894,25 +945,136 @@ export default function V3UnifiedEditor({
                       : `0 2px 8px ${subStyle.outlineColor}, 0 0 3px ${subStyle.outlineColor}`,
                   }}
                 >
-                  {activeSub?.pali || subs[0]?.pali}
+                  {displaySub?.pali}
                 </span>
               </div>
             )}
+              </div>
+
+              {/* Live Active Subtitle Status Bar */}
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  padding: '5px 8px',
+                  background: 'var(--panel-2)',
+                  borderRadius: 6,
+                  border: '1px solid var(--border)',
+                  fontSize: 11.5,
+                }}
+              >
+                <span style={{ color: activeIdx >= 0 ? '#4ade80' : 'var(--gold)', fontWeight: 700, whiteSpace: 'nowrap' }}>
+                  {displayIdx >= 0 ? `#${displayIdx + 1} (${fmtTc(displaySub.start)} – ${fmtTc(displaySub.end)})` : 'No Cue'}
+                </span>
+                <span
+                  className="font-serif-my"
+                  style={{
+                    color: 'var(--text)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    flex: 1,
+                  }}
+                >
+                  {displaySub?.pali || 'Waveform ကို နှိပ်ပြီး နားထောင်စစ်ဆေးပါ'}
+                </span>
+              </div>
+            </div>
           </div>
 
-          {burnFrameUrl && (
-            <div>
-              <span className="pill ok" style={{ marginBottom: 6 }}>
-                <CheckCircle2 size={11} /> Real FFmpeg HarfBuzz Frame ({burnFont})
-              </span>
-              <img src={burnFrameUrl} alt="HarfBuzz Check" style={{ width: '100%', borderRadius: 6, border: '1px solid var(--border)' }} />
-            </div>
-          )}
+          {/* Interactive Waveform + 5-Point Quick Spot-Check (Always under Video!) */}
+          <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <canvas
+              ref={waveRef}
+              width={1200}
+              height={64}
+              style={{ width: '100%', height: 64, borderRadius: 7, border: '1px solid var(--border)', cursor: 'pointer' }}
+              onClick={(e) => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                seekAndPlay(ratio * duration, true);
+              }}
+            />
+
+            {subs.length > 0 && (
+              <div className="row" style={{ justifyContent: 'space-between', gap: 6 }}>
+                <div className="row" style={{ gap: 4 }}>
+                  <span style={{ color: 'var(--gold)', fontWeight: 700, fontSize: 11 }}>Spot-Check:</span>
+                  {[
+                    { label: 'Start', pct: 0.01 },
+                    { label: '25%', pct: 0.25 },
+                    { label: '50%', pct: 0.5 },
+                    { label: '75%', pct: 0.75 },
+                    { label: 'End', pct: 0.96 },
+                  ].map((pt) => (
+                    <button
+                      key={pt.label}
+                      className="btn btn-xs"
+                      style={{ padding: '2px 6px', fontSize: 10.5 }}
+                      onClick={() => seekAndPlay(duration * pt.pct, true)}
+                    >
+                      ▶ {pt.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="row" style={{ gap: 5 }}>
+                  <span className={`pill ${qaStats.coveragePct >= 90 ? 'ok' : ''}`} style={{ fontSize: 10 }}>
+                    {qaStats.coveragePct}%
+                  </span>
+                  {qaStats.warnIndices.length > 0 ? (
+                    <button
+                      className="btn btn-xs"
+                      style={{ borderColor: '#ef4444', color: '#fca5a5', padding: '2px 7px', fontSize: 10.5 }}
+                      onClick={jumpNextWarning}
+                    >
+                      ⚠ {qaStats.warnIndices.length} Warn
+                    </button>
+                  ) : (
+                    <span className="pill ok" style={{ fontSize: 10 }}>✅ 0 Warn</span>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {burnFrameUrl && (
+              <div>
+                <span className="pill ok" style={{ marginBottom: 6 }}>
+                  <CheckCircle2 size={11} /> Real FFmpeg HarfBuzz Frame ({burnFont})
+                </span>
+                <img src={burnFrameUrl} alt="HarfBuzz Check" style={{ width: '100%', borderRadius: 6, border: '1px solid var(--border)' }} />
+              </div>
+            )}
+          </div>
         </div>
 
-        {/* Right: MP3 + Animation Duration Sync + Subtitle Style + 1080p Export */}
-        <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <strong style={{ fontSize: 13.5, color: 'var(--gold)' }}>Animation + MP3 Duration Sync &amp; Export</strong>
+        {/* RIGHT COLUMN: 3-Tab Pro Inspector (Subtitles | Audio & Style | Export & Shorts) */}
+        <div className="v3-inspector-col">
+          <div className="v3-tab-bar">
+            <button
+              className={`v3-tab-btn ${rightTab === 'subtitles' ? 'active' : ''}`}
+              onClick={() => setRightTab('subtitles')}
+            >
+              <ListVideo size={13} /> Subtitles ({subs.length})
+            </button>
+            <button
+              className={`v3-tab-btn ${rightTab === 'style' ? 'active' : ''}`}
+              onClick={() => setRightTab('style')}
+            >
+              <Sliders size={13} /> Audio &amp; Style
+            </button>
+            <button
+              className={`v3-tab-btn ${rightTab === 'export' ? 'active' : ''}`}
+              onClick={() => setRightTab('export')}
+            >
+              <Film size={13} /> Export &amp; Shorts
+            </button>
+          </div>
+
+          <div className="v3-tab-body">
+            {rightTab === 'style' && (
+              <>
 
           {/* MP3 Selector */}
           <div>
@@ -1252,7 +1414,11 @@ export default function V3UnifiedEditor({
               </div>
             </div>
           </div>
+              </>
+            )}
 
+            {rightTab === 'export' && (
+              <>
           {/* 1-Click 1080p Export */}
           <button
             className="btn btn-primary"
@@ -1422,16 +1588,14 @@ export default function V3UnifiedEditor({
               </div>
             )}
           </div>
-        </div>
-      </div>
+              </>
+            )}
 
-      {/* BOTTOM FULL-WIDTH: WAVEFORM + GEMINI WEB SRT WORKFLOW (ZERO API) */}
-      <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-          <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
-            <strong style={{ fontSize: 13.5, color: 'var(--gold)' }}>
-              Audio Waveform &amp; Subtitle Timing ({subs.length} segments)
-            </strong>
+            {rightTab === 'subtitles' && (
+              <>
+        {/* SUBTITLES TAB: AI SRT + Upload + Search + Auto-Follow Live List */}
+        <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+          <div className="row" style={{ flexWrap: 'wrap', gap: 5 }}>
             <button
               className="btn btn-xs"
               style={{
@@ -1731,94 +1895,49 @@ export default function V3UnifiedEditor({
           </div>
         )}
 
-        {/* Fast 5-Point Spot-Check + Auto-QA Health Strip (Verify 1-hour video in 30s!) */}
-        {subs.length > 0 && (
-          <div
-            className="row"
-            style={{
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: 6,
-              padding: '6px 10px',
-              background: 'var(--panel-2)',
-              borderRadius: 6,
-              border: '1px solid var(--border)',
-              fontSize: 11.5,
-            }}
-          >
-            <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-              <span style={{ color: 'var(--gold)', fontWeight: 700 }}>Quick Spot-Check:</span>
-              {[
-                { label: 'Start', pct: 0.01 },
-                { label: '25%', pct: 0.25 },
-                { label: '50%', pct: 0.5 },
-                { label: '75%', pct: 0.75 },
-                { label: 'End', pct: 0.96 },
-              ].map((pt) => (
-                <button
-                  key={pt.label}
-                  className="btn btn-xs"
-                  style={{ padding: '2px 7px', fontSize: 11 }}
-                  onClick={() => seekAndPlay(duration * pt.pct, true)}
-                >
-                  ▶ {pt.label} ({fmtTc(duration * pt.pct)})
-                </button>
-              ))}
-            </div>
-            <div className="row" style={{ gap: 6 }}>
-              <span className={`pill ${qaStats.coveragePct >= 90 ? 'ok' : ''}`} style={{ fontSize: 10.5 }}>
-                Coverage: {qaStats.coveragePct}% (ends {fmtTc(qaStats.lastEnd)})
-              </span>
-              {qaStats.warnIndices.length > 0 ? (
-                <button
-                  className="btn btn-xs"
-                  style={{ borderColor: '#ef4444', color: '#fca5a5', padding: '2px 8px', fontSize: 11 }}
-                  onClick={jumpNextWarning}
-                >
-                  ⚠ {qaStats.warnIndices.length} Warnings — Jump Next
-                </button>
-              ) : (
-                <span className="pill ok" style={{ fontSize: 10.5 }}>✅ 0 Timing Warnings</span>
-              )}
-            </div>
+        {/* Search + Auto-Follow Toggle */}
+        <div className="row" style={{ gap: 6 }}>
+          <div style={{ position: 'relative', flex: 1 }}>
+            <Search size={12} style={{ position: 'absolute', left: 8, top: '50%', transform: 'translateY(-50%)', color: 'var(--muted)' }} />
+            <input
+              className="input"
+              style={{ padding: '5px 8px 5px 26px', fontSize: 12 }}
+              placeholder="စာသား သို့မဟုတ် #နံပါတ် ရှာရန် (ဥပမာ #50)..."
+              value={subSearch}
+              onChange={(e) => setSubSearch(e.target.value)}
+            />
           </div>
-        )}
+          <button
+            className={`btn btn-xs ${autoFollow ? 'btn-primary' : ''}`}
+            onClick={() => setAutoFollow((v) => !v)}
+            title="Auto-scroll subtitle list to follow active video audio"
+          >
+            Auto-Follow: {autoFollow ? 'ON' : 'OFF'}
+          </button>
+        </div>
 
-        <canvas
-          ref={waveRef}
-          width={1200}
-          height={72}
-          style={{ width: '100%', height: 72, borderRadius: 7, border: '1px solid var(--border)', cursor: 'pointer' }}
-          onClick={(e) => {
-            const rect = e.currentTarget.getBoundingClientRect();
-            const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-            seekAndPlay(ratio * duration, true);
-          }}
-        />
-
-        <div style={{ maxHeight: 280, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
-          {subs.map((s, idx) => {
+        <div className="v3-sub-list">
+          {filteredSubs.map(({ s, idx }) => {
             const segDur = Number((s.end - s.start).toFixed(2));
             const prevGap = idx > 0 ? Number((s.start - subs[idx - 1].end).toFixed(2)) : 0;
             const tooLong = segDur > 6.0;
             const bigGap = prevGap > 3.0;
             const hasWarn = tooLong || bigGap;
+            const isCurrent = idx === displayIdx;
             return (
               <div
                 key={s.id || idx}
+                ref={(el) => {
+                  if (el) subRowRefs.current[idx] = el;
+                }}
+                className="v3-sub-row"
                 style={{
-                  display: 'grid',
-                  gridTemplateColumns: '64px 72px 72px 1fr auto 110px',
-                  gap: 6,
-                  alignItems: 'center',
-                  padding: '5px 8px',
-                  borderRadius: 6,
-                  background: hasWarn
-                    ? 'rgba(239, 68, 68, 0.14)'
-                    : idx === activeIdx
-                      ? 'rgba(245, 194, 107, 0.1)'
+                  background: isCurrent
+                    ? 'rgba(245, 194, 107, 0.16)'
+                    : hasWarn
+                      ? 'rgba(239, 68, 68, 0.12)'
                       : 'var(--panel-2)',
-                  border: `1px solid ${hasWarn ? '#ef4444' : idx === activeIdx ? 'var(--gold)' : 'var(--border)'}`,
+                  border: `1px solid ${isCurrent ? 'var(--gold)' : hasWarn ? '#ef4444' : 'var(--border)'}`,
                 }}
               >
                 <button className="btn btn-primary btn-xs" onClick={() => seekAndPlay(s.start, true)}>
@@ -1828,7 +1947,7 @@ export default function V3UnifiedEditor({
                   type="number"
                   step="0.1"
                   className="input"
-                  style={{ padding: '4px 6px', fontSize: 11.5 }}
+                  style={{ padding: '4px 5px', fontSize: 11, width: 64 }}
                   value={s.start}
                   onChange={(e) =>
                     setSegments(subs.map((x, i) => (i === idx ? { ...x, start: parseFloat(e.target.value) || 0 } : x)))
@@ -1838,14 +1957,14 @@ export default function V3UnifiedEditor({
                   type="number"
                   step="0.1"
                   className="input"
-                  style={{ padding: '4px 6px', fontSize: 11.5 }}
+                  style={{ padding: '4px 5px', fontSize: 11, width: 64 }}
                   value={s.end}
                   onChange={(e) =>
                     setSegments(subs.map((x, i) => (i === idx ? { ...x, end: parseFloat(e.target.value) || 0 } : x)))
                   }
                 />
                 <input
-                  className="input font-serif-my"
+                  className="input font-serif-my v3-sub-text-input"
                   style={{ padding: '4px 8px', fontSize: 12.5 }}
                   value={s.pali}
                   onChange={(e) =>
@@ -1854,15 +1973,15 @@ export default function V3UnifiedEditor({
                 />
                 <span
                   style={{
-                    fontSize: 11,
+                    fontSize: 10.5,
                     fontWeight: hasWarn ? 700 : 400,
                     color: hasWarn ? '#f87171' : 'var(--muted)',
                     whiteSpace: 'nowrap',
                   }}
                 >
-                  {tooLong ? `⚠ ${segDur}s (>6s)` : bigGap ? `⚠ gap ${prevGap}s` : `${segDur}s`}
+                  {tooLong ? `⚠ ${segDur}s` : bigGap ? `⚠ +${prevGap}s` : `${segDur}s`}
                 </span>
-                <div className="row" style={{ gap: 4, justifyContent: 'flex-end' }}>
+                <div className="v3-sub-actions">
                   <button className="btn btn-xs" onClick={() => splitSeg(idx)} title="Split">
                     <Scissors size={11} />
                   </button>
@@ -1876,6 +1995,10 @@ export default function V3UnifiedEditor({
               </div>
             );
           })}
+        </div>
+              </>
+            )}
+          </div>
         </div>
       </div>
     </div>
