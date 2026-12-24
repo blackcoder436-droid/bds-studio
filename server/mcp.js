@@ -700,6 +700,7 @@ export function attachMcpEndpoint(app, deps) {
     runFfmpeg,
     escapeFfmpegFilterPath,
     getMcpToken,
+    verifyOAuthAccessToken,
   } = deps;
 
   function setJob(jobId, state) {
@@ -709,17 +710,19 @@ export function attachMcpEndpoint(app, deps) {
 
   function verifyAuth(req, res) {
     const expected = getMcpToken();
-    if (!expected) {
-      res.status(503).json({
-        jsonrpc: '2.0',
-        error: { code: -32000, message: 'MCP_AUTH_TOKEN is not configured in .env on the server.' },
-      });
-      return false;
-    }
+    const baseUrl = getPublicBaseUrl(req);
     const authHeader = String(req.headers.authorization || '');
     const match = authHeader.match(/^Bearer\s+(.+)$/i);
     const provided = match ? match[1].trim() : '';
-    if (!timingSafeMatch(provided, expected)) {
+
+    const isStaticOk = Boolean(expected && timingSafeMatch(provided, expected));
+    const isOAuthOk = Boolean(provided && verifyOAuthAccessToken && verifyOAuthAccessToken(provided));
+
+    if (!isStaticOk && !isOAuthOk) {
+      res.setHeader(
+        'WWW-Authenticate',
+        `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource"`
+      );
       res.status(401).json({
         jsonrpc: '2.0',
         error: { code: -32001, message: 'Unauthorized: missing or invalid Bearer token.' },
@@ -2014,6 +2017,18 @@ export function attachMcpEndpoint(app, deps) {
         },
       });
     }
+  });
+
+  app.options('/mcp', (_, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Mcp-Session-Id, MCP-Protocol-Version');
+    res.status(204).end();
+  });
+
+  app.delete('/mcp', (req, res) => {
+    if (!verifyAuth(req, res)) return;
+    res.status(204).end();
   });
 
   app.get('/mcp', (req, res) => {

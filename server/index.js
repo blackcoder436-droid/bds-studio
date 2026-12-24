@@ -12,6 +12,7 @@ import { generateAssContent, generateSrtContent, getDefaultMyanmarFont } from '.
 import { transcribeAudioWithGemini, generateVisualWithGemini } from './ai.js';
 import { splitAudioIntoChunks, generateAiSrtForAudio } from './aiSrt.js';
 import { attachMcpEndpoint, checkWhisperAvailable, runWhisperAlignForApi, renderThumbnailV3 } from './mcp.js';
+import { attachMcpOAuth } from './mcpOAuth.js';
 import { createDiskStore } from './store.js';
 import { createProjectManager } from './projects.js';
 import { createTemplateManager } from './templates.js';
@@ -117,6 +118,7 @@ const PORT = process.env.PORT || 3456;
 
 app.use(cors());
 app.use(express.json({ limit: '160mb' }));
+app.use(express.urlencoded({ extended: true }));
 
 // Admin Auth endpoints (public)
 app.get('/api/auth/status', (req, res) => {
@@ -2836,6 +2838,13 @@ app.get('/api/jobs/:id', (req, res) => {
   res.json(job);
 });
 
+const { verifyOAuthAccessToken } = attachMcpOAuth(app, {
+  DATA_DIR,
+  getAdminPassword,
+  getMcpToken,
+  verifyAdminCookie,
+});
+
 attachMcpEndpoint(app, {
   UPLOADS_DIR,
   OUTPUTS_DIR,
@@ -2853,6 +2862,7 @@ attachMcpEndpoint(app, {
   runFfmpeg,
   escapeFfmpegFilterPath,
   getMcpToken,
+  verifyOAuthAccessToken,
 });
 
 if (fs.existsSync(DIST_DIR)) {
