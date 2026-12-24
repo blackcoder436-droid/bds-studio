@@ -58,6 +58,8 @@ export default function V3UnifiedEditor({
   const [peaks, setPeaks] = useState([]);
   const [currentTime, setCurrentTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isBuffering, setIsBuffering] = useState(false);
+  const [audioErr, setAudioErr] = useState('');
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
   const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
@@ -571,42 +573,25 @@ export default function V3UnifiedEditor({
   const duration = audio.duration || 130;
   const totalOutputDuration = duration * rounds;
 
-  // Decode real waveform peaks from episode MP3
+  // Fetch lightweight 2KB server-side waveform peaks (zero 90MB download & zero Chrome cache-lock deadlock!)
   useEffect(() => {
-    if (!audio.url) {
+    if (!audio.file) {
       setPeaks([]);
       return;
     }
     let cancelled = false;
-    (async () => {
-      try {
-        const resp = await fetch(audio.url);
-        const buf = await resp.arrayBuffer();
-        const ctx = new (window.AudioContext || window.webkitAudioContext)();
-        const decoded = await ctx.decodeAudioData(buf);
-        const raw = decoded.getChannelData(0);
-        const bars = 460;
-        const step = Math.max(1, Math.floor(raw.length / bars));
-        const arr = [];
-        for (let i = 0; i < bars; i++) {
-          let max = 0;
-          const st = i * step;
-          for (let j = 0; j < step && st + j < raw.length; j += 8) {
-            const v = Math.abs(raw[st + j]);
-            if (v > max) max = v;
-          }
-          arr.push(max);
-        }
-        ctx.close().catch(() => {});
-        if (!cancelled) setPeaks(arr);
-      } catch {
+    fetch(`/api/audio/peaks?file=${encodeURIComponent(audio.file)}&bars=460`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (!cancelled && Array.isArray(d.peaks)) setPeaks(d.peaks);
+      })
+      .catch(() => {
         if (!cancelled) setPeaks([]);
-      }
-    })();
+      });
     return () => {
       cancelled = true;
     };
-  }, [audio.url]);
+  }, [audio.file]);
 
   // Draw waveform + subtitle regions + playhead
   useEffect(() => {
@@ -653,7 +638,18 @@ export default function V3UnifiedEditor({
   useEffect(() => {
     const a = audioRef.current;
     if (!a) return;
+    setAudioErr('');
     const onTime = () => setCurrentTime(a.currentTime);
+    const onWaiting = () => setIsBuffering(true);
+    const onCanPlay = () => setIsBuffering(false);
+    const onPlaying = () => {
+      setIsBuffering(false);
+      setIsPlaying(true);
+      if (videoRef.current) {
+        videoRef.current.playbackRate = (anim.speed || 1.0) * playbackSpeed;
+        videoRef.current.play().catch(() => {});
+      }
+    };
     const onPlay = () => {
       setIsPlaying(true);
       if (videoRef.current) {
@@ -663,17 +659,31 @@ export default function V3UnifiedEditor({
     };
     const onPause = () => {
       setIsPlaying(false);
+      setIsBuffering(false);
       if (videoRef.current) videoRef.current.pause();
     };
+    const onError = () => {
+      setIsPlaying(false);
+      setIsBuffering(false);
+      setAudioErr('Audio stream could not load — click Play again or refresh.');
+    };
     a.addEventListener('timeupdate', onTime);
+    a.addEventListener('waiting', onWaiting);
+    a.addEventListener('canplay', onCanPlay);
+    a.addEventListener('playing', onPlaying);
     a.addEventListener('play', onPlay);
     a.addEventListener('pause', onPause);
     a.addEventListener('ended', onPause);
+    a.addEventListener('error', onError);
     return () => {
       a.removeEventListener('timeupdate', onTime);
+      a.removeEventListener('waiting', onWaiting);
+      a.removeEventListener('canplay', onCanPlay);
+      a.removeEventListener('playing', onPlaying);
       a.removeEventListener('play', onPlay);
       a.removeEventListener('pause', onPause);
       a.removeEventListener('ended', onPause);
+      a.removeEventListener('error', onError);
     };
   }, [audio.url, anim.speed, playbackSpeed]);
 
@@ -838,9 +848,28 @@ export default function V3UnifiedEditor({
   };
 
   const togglePlay = () => {
-    if (!audioRef.current) return;
-    if (audioRef.current.paused) audioRef.current.play().catch(() => {});
-    else audioRef.current.pause();
+    const a = audioRef.current;
+    if (!a) return;
+    setAudioErr('');
+    if (a.paused) {
+      a.playbackRate = playbackSpeed;
+      a.volume = isMuted ? 0 : volume;
+      a.muted = isMuted;
+      const p = a.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch((err) => {
+          setIsPlaying(false);
+          setAudioErr(err?.message || 'Playback blocked — click Play again.');
+        });
+      }
+      if (videoRef.current) {
+        videoRef.current.playbackRate = (anim.speed || 1.0) * playbackSpeed;
+        videoRef.current.play().catch(() => {});
+      }
+    } else {
+      a.pause();
+      if (videoRef.current) videoRef.current.pause();
+    }
   };
 
   const handleUploadMp3 = async (file) => {
@@ -977,7 +1006,7 @@ export default function V3UnifiedEditor({
 
   return (
     <div className="v3-editor-page">
-      {audio.url && <audio ref={audioRef} src={audio.url} preload="auto" />}
+      {audio.url && <audio key={audio.url} ref={audioRef} src={audio.url} preload="metadata" />}
 
       {/* Top Episode Header */}
       <div className="row" style={{ justifyContent: 'space-between', flexShrink: 0 }}>
@@ -1008,8 +1037,9 @@ export default function V3UnifiedEditor({
             <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: 8 }}>
               <div className="row" style={{ justifyContent: 'space-between', gap: 6 }}>
                 <strong style={{ fontSize: 12.5, color: 'var(--gold)' }}>
-                  Synced Video Player (Click Video / Space = Play-Pause)
+                  Synced Video Player {isBuffering ? '(Buffering...)' : '(Click Video / Space = Play-Pause)'}
                 </strong>
+                {audioErr && <span style={{ fontSize: 11, color: '#fca5a5' }}>{audioErr}</span>}
                 <button className="btn btn-xs" onClick={verifyBurnInFrame} disabled={burnBusy}>
                   <Eye size={12} /> {burnBusy ? '...' : 'Verify Burn-in Frame'}
                 </button>
