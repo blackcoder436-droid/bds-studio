@@ -95,6 +95,13 @@ export default function V3UnifiedEditor({
   const [auditReport, setAuditReport] = useState(null);
   const [auditErr, setAuditErr] = useState('');
 
+  // Targeted Range Re-Transcribe (e.g. 50:00–62:49) + AI Pali Proofread state
+  const [rangeOpen, setRangeOpen] = useState(false);
+  const [rangeStartMin, setRangeStartMin] = useState(50);
+  const [rangeEndMin, setRangeEndMin] = useState(63);
+  const [rangeBusy, setRangeBusy] = useState(false);
+  const [cleanPaliBusy, setCleanPaliBusy] = useState(false);
+
   const [burnFrameUrl, setBurnFrameUrl] = useState('');
   const [burnFont, setBurnFont] = useState('');
   const [burnBusy, setBurnBusy] = useState(false);
@@ -131,7 +138,107 @@ export default function V3UnifiedEditor({
     setImportOkMsg('');
     setAuditReport(null);
     setAuditErr('');
+    const durMin = Math.ceil((episode?.audio?.duration || 120) / 60);
+    setRangeStartMin(Math.max(0, durMin - 13));
+    setRangeEndMin(durMin);
   }, [episode.id, episode?.audio?.file]);
+
+  const runRetranscribeRange = async () => {
+    if (!audio.file) return;
+    if (!hasGeminiKey) {
+      setKeyOpen(true);
+      setAiSrtErr('Range Re-Transcribe သုံးရန် Gemini API Key ထည့်ပေးပါ။');
+      return;
+    }
+    setRangeBusy(true);
+    setAiSrtErr('');
+    setAiSrtJob({ status: 'running', stage: `Re-transcribing ${rangeStartMin}m – ${rangeEndMin}m (1-min chunks)...`, progress: 5 });
+    try {
+      const resp = await fetch('/api/ai/retranscribe-range', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          episodeId: episode.id,
+          audioFile: audio.file,
+          segments: subs,
+          startSec: Math.max(0, Number(rangeStartMin) * 60),
+          endSec: Math.min(duration, Number(rangeEndMin) * 60),
+        }),
+      });
+      const d = await resp.json();
+      if (!resp.ok) throw new Error(d.error || 'Range Re-Transcribe failed');
+      const poll = setInterval(async () => {
+        try {
+          const jr = await fetch(`/api/jobs/${d.jobId}`);
+          const jd = await jr.json();
+          setAiSrtJob(jd);
+          if (jd.status === 'done') {
+            clearInterval(poll);
+            setRangeBusy(false);
+            if (Array.isArray(jd.outputs?.segments)) setSegments(jd.outputs.segments);
+            if (jd.outputs?.audit) setAuditReport(jd.outputs.audit);
+            if (onRefresh) onRefresh();
+          } else if (jd.status === 'error') {
+            clearInterval(poll);
+            setRangeBusy(false);
+            setAiSrtErr(jd.error || 'Range Re-Transcribe failed');
+          }
+        } catch (e) {
+          clearInterval(poll);
+          setRangeBusy(false);
+          setAiSrtErr(e.message || String(e));
+        }
+      }, 1500);
+    } catch (err) {
+      setRangeBusy(false);
+      setAiSrtErr(err.message || String(err));
+    }
+  };
+
+  const runCleanPaliProofread = async () => {
+    if (!subs.length) return;
+    if (!hasGeminiKey) {
+      setKeyOpen(true);
+      setAiSrtErr('AI Pali Proofread သုံးရန် Gemini API Key ထည့်ပေးပါ။');
+      return;
+    }
+    setCleanPaliBusy(true);
+    setAiSrtErr('');
+    setAiSrtJob({ status: 'running', stage: 'AI Proofreading Pali spelling & removing Thai/foreign chars...', progress: 5 });
+    try {
+      const resp = await fetch('/api/subtitles/clean-pali', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ episodeId: episode.id, segments: subs }),
+      });
+      const d = await resp.json();
+      if (!resp.ok) throw new Error(d.error || 'AI Pali Proofread failed');
+      const poll = setInterval(async () => {
+        try {
+          const jr = await fetch(`/api/jobs/${d.jobId}`);
+          const jd = await jr.json();
+          setAiSrtJob(jd);
+          if (jd.status === 'done') {
+            clearInterval(poll);
+            setCleanPaliBusy(false);
+            if (Array.isArray(jd.outputs?.segments)) setSegments(jd.outputs.segments);
+            if (onRefresh) onRefresh();
+          } else if (jd.status === 'error') {
+            clearInterval(poll);
+            setCleanPaliBusy(false);
+            setAiSrtErr(jd.error || 'AI Pali Proofread failed');
+          }
+        } catch (e) {
+          clearInterval(poll);
+          setCleanPaliBusy(false);
+          setAiSrtErr(e.message || String(e));
+        }
+      }, 1500);
+    } catch (err) {
+      setCleanPaliBusy(false);
+      setAiSrtErr(err.message || String(err));
+    }
+  };
 
   const runAutoAuditAndFix = async () => {
     if (!audio.file || !subs.length) return;
@@ -1916,6 +2023,22 @@ export default function V3UnifiedEditor({
               <Wand2 size={12} /> {auditBusy ? 'Auditing & Fixing...' : 'Auto-Audit & Fix All'}
             </button>
             <button
+              className={`btn btn-xs ${rangeOpen ? 'btn-primary' : ''}`}
+              disabled={!audio.file || rangeBusy}
+              onClick={() => setRangeOpen((v) => !v)}
+              title="Re-transcribe ONLY a bad time range (e.g. 50m–63m) in 1-min precision chunks without touching the rest"
+            >
+              {rangeBusy ? 'Fixing Range...' : 'Fix Time Range'}
+            </button>
+            <button
+              className="btn btn-xs"
+              disabled={!subs.length || cleanPaliBusy}
+              onClick={runCleanPaliProofread}
+              title="AI Proofread all subtitles: fixes Thai/foreign letters (e.g. อัต -> အတ္တ) & Pali typos while keeping exact timestamps"
+            >
+              {cleanPaliBusy ? 'Cleaning Pali...' : 'Fix Pali / Typos'}
+            </button>
+            <button
               className={`btn btn-xs ${keyOpen ? 'btn-primary' : ''}`}
               onClick={() => setKeyOpen((v) => !v)}
               title={hasGeminiKey ? `Gemini Key Saved (${maskedKey})` : 'Set Gemini API Key'}
@@ -2031,7 +2154,47 @@ export default function V3UnifiedEditor({
           </div>
         )}
 
-        {aiSrtJob && (aiSrtBusy || aiSrtJob.status === 'done') && (
+        {rangeOpen && (
+          <div className="asset-card" style={{ padding: 8, display: 'flex', flexDirection: 'column', gap: 6, borderColor: 'rgba(245, 194, 107, 0.45)' }}>
+            <div className="row" style={{ justifyContent: 'space-between' }}>
+              <strong style={{ fontSize: 11.5, color: 'var(--gold)' }}>
+                1-Min Precision Re-Transcribe Range (ဥပမာ မိနစ် 50 မှ 63 အထိပဲ ပြန်ထုတ်ရန်)
+              </strong>
+              <button className="btn btn-xs" onClick={() => setRangeOpen(false)}>Close</button>
+            </div>
+            <div className="row" style={{ gap: 6 }}>
+              <label className="label" style={{ margin: 0 }}>Start (min):</label>
+              <input
+                type="number"
+                min={0}
+                max={Math.ceil(duration / 60)}
+                className="input"
+                style={{ width: 66, padding: '4px 6px', fontSize: 12 }}
+                value={rangeStartMin}
+                onChange={(e) => setRangeStartMin(Number(e.target.value) || 0)}
+              />
+              <label className="label" style={{ margin: 0 }}>End (min):</label>
+              <input
+                type="number"
+                min={1}
+                max={Math.ceil(duration / 60)}
+                className="input"
+                style={{ width: 66, padding: '4px 6px', fontSize: 12 }}
+                value={rangeEndMin}
+                onChange={(e) => setRangeEndMin(Number(e.target.value) || 1)}
+              />
+              <button
+                className="btn btn-primary btn-xs"
+                disabled={rangeBusy || rangeEndMin <= rangeStartMin}
+                onClick={runRetranscribeRange}
+              >
+                <Sparkles size={11} /> {rangeBusy ? 'Re-transcribing...' : `Re-Transcribe ${rangeStartMin}m–${rangeEndMin}m`}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {aiSrtJob && (aiSrtBusy || rangeBusy || cleanPaliBusy || aiSrtJob.status === 'done') && (
           <div className="asset-card" style={{ padding: 8, borderColor: aiSrtJob.status === 'done' ? 'rgba(74, 222, 128, 0.4)' : 'rgba(56, 189, 248, 0.4)' }}>
             <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
               <span style={{ fontSize: 11.5, color: aiSrtJob.status === 'done' ? '#4ade80' : '#38bdf8' }}>
@@ -2085,7 +2248,35 @@ export default function V3UnifiedEditor({
                 Total: {auditReport.summary.segments_before} → {auditReport.summary.segments_after}
               </span>
               <span className="pill">Sutta Pauses: {auditReport.summary.true_sutta_pauses_count}</span>
+              {auditReport.summary.foreign_script_cues_count > 0 && (
+                <span className="pill" style={{ borderColor: '#f59e0b', color: '#fde68a' }}>
+                  Foreign/Thai Script: {auditReport.summary.foreign_script_cues_count}
+                </span>
+              )}
             </div>
+
+            {auditReport.foreign_script_cues?.length > 0 && (
+              <div style={{ fontSize: 11, color: '#fde68a' }}>
+                <div className="row" style={{ justifyContent: 'space-between', gap: 6 }}>
+                  <strong>⚠ {auditReport.foreign_script_cues.length} Foreign/Thai Script Cues detected (e.g. อัต):</strong>
+                  <button className="btn btn-primary btn-xs" disabled={cleanPaliBusy} onClick={runCleanPaliProofread}>
+                    <Sparkles size={11} /> {cleanPaliBusy ? 'Fixing...' : 'Auto-Fix All with AI'}
+                  </button>
+                </div>
+                <div className="row" style={{ gap: 4, marginTop: 4 }}>
+                  {auditReport.foreign_script_cues.slice(0, 10).map((c) => (
+                    <button
+                      key={`fs-${c.index}`}
+                      className="btn btn-xs"
+                      style={{ padding: '2px 6px', fontSize: 10.5, borderColor: '#f59e0b', color: '#fde68a' }}
+                      onClick={() => seekAndPlay(c.start, true)}
+                    >
+                      ▶ #{c.index} ({fmtTc(c.start)})
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {auditReport.silent_cues?.length > 0 && (
               <div style={{ fontSize: 11, color: '#fcd34d' }}>

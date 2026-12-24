@@ -32,36 +32,55 @@ function escapeAssText(text) {
 }
 
 /**
- * Wrap Burmese/Pali text cleanly into at most 2 lines of ~42 chars each,
+ * Wrap Burmese/Pali text cleanly so NO line exceeds maxCharsPerLine,
  * preferring Myanmar punctuation (။, ၊) and word spaces so syllables never break awkwardly.
  */
 export function wrapBurmeseSubtitle(rawText, maxCharsPerLine = 42) {
   const text = String(rawText || '').replace(/\s+/g, ' ').trim();
   if (!text || text.length <= maxCharsPerLine) return text;
 
-  const target = Math.min(maxCharsPerLine, Math.ceil(text.length / 2) + 4);
-  // 1. Try splitting near middle on Myanmar punctuation (၊ or ။)
-  let bestIdx = -1;
-  let bestDist = Infinity;
-  for (let i = 10; i < text.length - 6; i++) {
-    const ch = text[i];
-    if (ch === '၊' || ch === '။' || ch === ' ') {
-      const splitAt = ch === ' ' ? i : i + 1;
-      const dist = Math.abs(splitAt - target);
-      if (splitAt <= maxCharsPerLine + 2 && dist < bestDist) {
-        bestDist = dist;
-        bestIdx = splitAt;
+  const lines = [];
+  let rem = text;
+  while (rem.length > maxCharsPerLine && lines.length < 4) {
+    // Choose balanced split when <= 2 lines remain so lines look visually centered
+    const target = rem.length <= maxCharsPerLine * 2
+      ? Math.min(maxCharsPerLine, Math.ceil(rem.length / 2) + 3)
+      : maxCharsPerLine;
+
+    let bestIdx = -1;
+    let bestScore = Infinity;
+    const minCut = Math.max(8, Math.floor(target * 0.55));
+    const maxCut = Math.min(rem.length - 4, maxCharsPerLine + 2);
+
+    for (let i = minCut; i <= maxCut; i++) {
+      const ch = rem[i];
+      if (ch === '။' || ch === '၊' || ch === ' ') {
+        const splitAt = ch === ' ' ? i : i + 1;
+        const weight = ch === '။' ? 0.35 : ch === '၊' ? 0.55 : 1.0;
+        const score = Math.abs(splitAt - target) * weight;
+        if (splitAt <= maxCharsPerLine + 2 && score < bestScore) {
+          bestScore = score;
+          bestIdx = splitAt;
+        }
       }
     }
-  }
 
-  if (bestIdx > 0) {
-    const l1 = text.slice(0, bestIdx).trim();
-    const l2 = text.slice(bestIdx).trim();
-    return l2 ? `${l1}\n${l2}` : l1;
-  }
+    if (bestIdx <= 0) {
+      // Fallback: cut at a Myanmar base consonant so combining marks are never severed
+      let cut = Math.min(rem.length - 1, maxCharsPerLine);
+      while (cut > 10) {
+        const cp = rem.codePointAt(cut);
+        if (cp >= 0x1000 && cp <= 0x1021) break;
+        cut--;
+      }
+      bestIdx = cut;
+    }
 
-  return `${text.slice(0, maxCharsPerLine).trim()}\n${text.slice(maxCharsPerLine).trim()}`;
+    lines.push(rem.slice(0, bestIdx).trim());
+    rem = rem.slice(bestIdx).trim();
+  }
+  if (rem) lines.push(rem);
+  return lines.filter(Boolean).join('\n');
 }
 
 function hexToAssColor(hex = '#ffffff', alpha01 = 1) {
@@ -240,11 +259,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       const numLines = lines.length;
       const maxUnits = Math.max(...lines.map((l) => countMyanmarAdvanceUnits(l)));
 
-      const padX = Math.round(pad * 1.25) + 18;
-      const padY = Math.round(pad * 0.45) + 8;
-      const estTextW = Math.round(maxUnits * fSize * (bold ? 0.92 : 0.86)) + spacing * Math.max(0, lines[0].length - 1);
-      const boxW = Math.min(width - 100, Math.max(180, estTextW + padX * 2));
-      const boxH = Math.round(numLines * fSize * (0.72 + (lHeight - 1.0) * 0.42) + padY * 2);
+      const padX = Math.round(pad * 1.65) + 40;
+      const padY = Math.round(pad * 0.65) + 16;
+      // Measure against assFontSize (1.48x) so Myanmar glyphs NEVER poke outside left/right pill edges!
+      const longestLineLen = Math.max(...lines.map((l) => l.length));
+      const estTextW = Math.round(maxUnits * assFontSize * (bold ? 0.88 : 0.82)) + spacing * Math.max(0, longestLineLen - 1);
+      const boxW = Math.min(width - 64, Math.max(220, estTextW + padX * 2));
+      const lineStepH = Math.round(assFontSize * (0.68 + (lHeight - 1.0) * 0.34));
+      const boxH = Math.min(Math.round(height * 0.42), Math.round(numLines * lineStepH + padY * 2));
 
       let centerY = Math.round(height / 2);
       if (position === 'top') {

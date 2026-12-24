@@ -347,8 +347,9 @@ export async function generateAiSrtForAudio({
         'Listen carefully to this short Myanmar/Pali Buddhist chanting clip and generate EVERY spoken/chanted line with EXACT acoustic timestamps.',
         'Strict Rules:',
         '- Transcribe EVERY SINGLE line chanted from 0.0s to ' + ch.durationSec.toFixed(1) + 's. Do NOT skip or summarize any lines.',
-        '- Use clean Myanmar Unicode (Pali/Burmese script).',
-        '- Keep each cue 1.5s to 5.5s (<= 45 Myanmar characters per line).',
+        '- STRICTLY Myanmar Unicode script ONLY (U+1000–U+109F). NEVER output Thai (e.g. อัต), Sinhala, Devanagari, Khmer, or Latin characters!',
+        '- Use accurate canonical Theravada Pali/Burmese spelling (e.g. အတ္တသမ္မာပဏိဓိ, နမော တဿ, သမ္မာသမ္ဗုဒ္ဓဿ).',
+        '- Keep EVERY cue short: 1.5s to 5.5s, strictly <= 42 Myanmar characters per cue (1-2 short lines MAX, NEVER combine multiple verses into one cue).',
         '- Timestamps MUST be exact seconds relative to THIS clip start (0.0 to ' + ch.durationSec.toFixed(1) + ').',
         '- Return ONLY a valid JSON array with no markdown:',
         '[{"start": 1.2, "end": 4.4, "text": "နမော တဿ ဘဂဝတော အရဟတော သမ္မာသမ္ဗုဒ္ဓဿ"}]',
@@ -393,6 +394,119 @@ export async function generateAiSrtForAudio({
       count: cleaned.length,
       duration_sec: totalDur,
       chunks_processed: chunks.length,
+      model: modelUsed,
+    };
+  } finally {
+    try {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
+/**
+ * Re-transcribe ONLY a specific time range [startSec, endSec] (e.g. 50:00–62:49)
+ * in ultra-accurate 1-minute chunks, snap to acoustic silences, and splice cleanly
+ * into existingSegments without touching the rest of the timeline!
+ */
+export async function retranscribeAudioRange({
+  audioPath,
+  startSec,
+  endSec,
+  existingSegments = [],
+  apiKey,
+  title = '',
+  chunkSec = 60,
+  runFfmpeg,
+  probeDuration,
+  ffmpegBin = 'ffmpeg',
+  tempDir,
+  onProgress,
+}) {
+  if (!apiKey) {
+    throw new Error('Gemini API key is required for Range Re-Transcribe.');
+  }
+  const totalDur = Number(((await probeDuration(audioPath)) || endSec || 0).toFixed(2));
+  const rStart = Math.max(0, Math.min(totalDur, Number(startSec) || 0));
+  const rEnd = Math.max(rStart + 2, Math.min(totalDur, Number(endSec) || totalDur));
+  const step = Math.max(30, Math.min(120, Number(chunkSec) || 60));
+
+  const workDir = path.join(tempDir, `range-srt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  fs.mkdirSync(workDir, { recursive: true });
+
+  try {
+    onProgress?.(5, `Scanning pauses & slicing ${fmtClock(rStart)}–${fmtClock(rEnd)} into 1-min precision chunks...`);
+    const silences = await detectSilenceBoundaries(audioPath, ffmpegBin);
+
+    const slices = [];
+    for (let t = rStart; t < rEnd - 0.5; t += step) {
+      const s = Number(t.toFixed(2));
+      const e = Number(Math.min(rEnd, t + step).toFixed(2));
+      if (e - s >= 0.8) slices.push({ start: s, end: e, dur: Number((e - s).toFixed(2)) });
+    }
+
+    const newSegs = [];
+    let modelUsed = '';
+    for (let i = 0; i < slices.length; i++) {
+      const sl = slices[i];
+      const pct = 10 + Math.round((i / slices.length) * 84);
+      onProgress?.(pct, `Re-transcribing ${fmtClock(sl.start)}–${fmtClock(sl.end)} (${i + 1}/${slices.length})...`);
+
+      const clipPath = path.join(workDir, `slice_${i}.mp3`);
+      await runFfmpeg([
+        '-y',
+        '-ss', String(sl.start),
+        '-t', String(sl.dur),
+        '-i', audioPath,
+        '-vn', '-ac', '1', '-ar', '24000',
+        '-c:a', 'libmp3lame', '-b:a', '64k',
+        clipPath,
+      ]);
+
+      const audioBase64 = fs.readFileSync(clipPath).toString('base64');
+      const prompt = [
+        `Listen carefully to this ${sl.dur.toFixed(1)}s Myanmar/Pali Buddhist chanting clip (${title || 'Paritta Chanting'}) and transcribe EVERY chanted line with EXACT acoustic timestamps.`,
+        'Strict Rules:',
+        `- Transcribe EVERY line from 0.0s to ${sl.dur.toFixed(1)}s. Do NOT skip or summarize.`,
+        '- STRICTLY Myanmar Unicode script ONLY (U+1000–U+109F). NEVER output Thai, Sinhala, Devanagari, or Latin characters!',
+        '- Keep EVERY cue short: 1.5s–5.2s, max 42 Myanmar characters per cue (1–2 short lines max).',
+        `- Timestamps MUST be exact seconds relative to THIS clip start (0.0 to ${sl.dur.toFixed(1)}).`,
+        '- Return ONLY a valid JSON array: [{"start": 0.8, "end": 4.1, "text": "..."}]',
+      ].join('\n');
+
+      const res = await callGeminiAudioSrt({ apiKey, audioBase64, prompt });
+      modelUsed = res.model;
+      const parsed = parseSrtOrJsonSegments(res.text, sl.start, sl.dur);
+      newSegs.push(...parsed);
+    }
+
+    // Snap new range segments to real acoustic pauses
+    newSegs.sort((a, b) => a.start - b.start);
+    const snappedNew = [];
+    for (const s of newSegs) {
+      if (!s.pali) continue;
+      let st = silences.ends.length ? snapToNearest(s.start, silences.ends, 0.75) : s.start;
+      let en = silences.starts.length ? snapToNearest(s.end, silences.starts, 0.75) : s.end;
+      if (en <= st + 0.3) {
+        st = s.start;
+        en = s.end;
+      }
+      if (snappedNew.length > 0 && st < snappedNew[snappedNew.length - 1].end) {
+        snappedNew[snappedNew.length - 1].end = Number(Math.max(snappedNew[snappedNew.length - 1].start + 0.25, st).toFixed(2));
+      }
+      if (en > st + 0.15) snappedNew.push({ ...s, start: st, end: en });
+    }
+
+    // Splice into existingSegments: keep everything outside [rStart, rEnd] untouched!
+    const kept = (existingSegments || []).filter((s) => Number(s.end) <= rStart + 0.15 || Number(s.start) >= rEnd - 0.15);
+    const merged = [...kept, ...snappedNew].sort((a, b) => a.start - b.start);
+
+    onProgress?.(100, `Re-transcribed ${fmtClock(rStart)}–${fmtClock(rEnd)}: ${snappedNew.length} crisp cues (${modelUsed})`);
+    return {
+      segments: merged,
+      range_cues: snappedNew.length,
+      total_cues: merged.length,
+      range_start: rStart,
+      range_end: rEnd,
       model: modelUsed,
     };
   } finally {

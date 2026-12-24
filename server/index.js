@@ -10,8 +10,8 @@ import ffmpegPath from 'ffmpeg-static';
 import ffprobeStatic from 'ffprobe-static';
 import { generateAssContent, generateSrtContent, getDefaultMyanmarFont } from './subtitles.js';
 import { transcribeAudioWithGemini, generateVisualWithGemini } from './ai.js';
-import { splitAudioIntoChunks, generateAiSrtForAudio } from './aiSrt.js';
-import { auditAndFixSubtitles, fillMissingSpeechGapsWithAi } from './subAudit.js';
+import { splitAudioIntoChunks, generateAiSrtForAudio, retranscribeAudioRange } from './aiSrt.js';
+import { auditAndFixSubtitles, fillMissingSpeechGapsWithAi, cleanAndProofreadPaliSubtitles } from './subAudit.js';
 import { attachMcpEndpoint, checkWhisperAvailable, runWhisperAlignForApi, renderThumbnailV3 } from './mcp.js';
 import { attachMcpOAuth } from './mcpOAuth.js';
 import { createDiskStore } from './store.js';
@@ -2023,6 +2023,160 @@ app.post('/api/subtitles/fill-gaps', async (req, res) => {
     }
 
     res.json({ ...report, added_cues: filled.addedCount });
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
+});
+
+// Re-Transcribe ONLY a broken time range (e.g. 50:00–62:49) in 1-min precision chunks without touching 00:00–50:00
+app.post('/api/ai/retranscribe-range', async (req, res) => {
+  try {
+    const episodeId = String(req.body?.episodeId || '').trim();
+    const ep = episodeId ? episodeManager.get(episodeId) : null;
+    const audioFile = path.basename(String(req.body?.audioFile || ep?.audio?.file || ''));
+    const existingSegments = Array.isArray(req.body?.segments) ? req.body.segments : ep?.subtitles?.segments || [];
+    const startSec = Number(req.body?.startSec) || 0;
+    const endSec = Number(req.body?.endSec) || 0;
+
+    if (!audioFile) return res.status(400).json({ error: 'audioFile is required' });
+    const srcPath = path.join(UPLOADS_DIR, audioFile);
+    if (!fs.existsSync(srcPath)) return res.status(404).json({ error: 'Audio file not found' });
+
+    const apiKey = getGeminiKey();
+    if (!apiKey) return res.status(400).json({ error: 'Gemini API key is required.', needsKey: true });
+
+    const jobId = `rangesrt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const jobState = {
+      id: jobId,
+      status: 'running',
+      stage: 'Starting 1-min Precision Range Re-Transcribe...',
+      progress: 5,
+      outputs: {},
+      meta: { episodeId, audioFile, startSec, endSec },
+      error: null,
+    };
+    jobs.set(jobId, jobState);
+    persistJobs();
+    res.json({ jobId });
+
+    (async () => {
+      try {
+        const result = await retranscribeAudioRange({
+          audioPath: srcPath,
+          startSec,
+          endSec,
+          existingSegments,
+          apiKey,
+          title: ep?.burmeseTitle || '',
+          chunkSec: 60,
+          runFfmpeg,
+          probeDuration,
+          ffmpegBin: ffmpegPath || 'ffmpeg',
+          tempDir: OUTPUTS_DIR,
+          onProgress: (pct, stage) => {
+            jobState.progress = pct;
+            jobState.stage = stage;
+            persistJobs();
+          },
+        });
+
+        // Auto-run acoustic audit/split so no >5.8s or >76-char cues remain!
+        const totalDur = Number(((await probeDuration(srcPath)) || ep?.audio?.duration || 0).toFixed(2));
+        const audited = await auditAndFixSubtitles({
+          audioPath: srcPath,
+          segments: result.segments,
+          totalDur,
+          ffmpegBin: ffmpegPath || 'ffmpeg',
+          maxSegSec: 5.8,
+          applyAutoFix: true,
+        });
+
+        if (ep) {
+          episodeManager.update(ep.id, {
+            subtitles: {
+              ...(ep.subtitles || {}),
+              status: audited.segments.length ? 'ready' : 'pending',
+              segments: audited.segments,
+            },
+          });
+        }
+
+        jobState.status = 'done';
+        jobState.progress = 100;
+        jobState.stage = `Range fixed! (${result.range_cues} new cues, ${audited.segments.length} total)`;
+        jobState.outputs = { ...result, segments: audited.segments, audit: audited };
+        persistJobs();
+      } catch (err) {
+        jobState.status = 'error';
+        jobState.error = err.message || String(err);
+        jobState.stage = 'Range Re-Transcribe failed';
+        persistJobs();
+      }
+    })();
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
+});
+
+// 1-Click AI Pali/Burmese Spell-Check & Foreign Script (Thai/Devanagari) Cleaner
+app.post('/api/subtitles/clean-pali', async (req, res) => {
+  try {
+    const episodeId = String(req.body?.episodeId || '').trim();
+    const ep = episodeId ? episodeManager.get(episodeId) : null;
+    const segments = Array.isArray(req.body?.segments) ? req.body.segments : ep?.subtitles?.segments || [];
+
+    const apiKey = getGeminiKey();
+    if (!apiKey) return res.status(400).json({ error: 'Gemini API key is required.', needsKey: true });
+
+    const jobId = `cleanpali-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const jobState = {
+      id: jobId,
+      status: 'running',
+      stage: 'Starting AI Pali Proofread & Thai/Foreign Script Cleanup...',
+      progress: 5,
+      outputs: {},
+      meta: { episodeId },
+      error: null,
+    };
+    jobs.set(jobId, jobState);
+    persistJobs();
+    res.json({ jobId });
+
+    (async () => {
+      try {
+        const result = await cleanAndProofreadPaliSubtitles({
+          segments,
+          apiKey,
+          title: ep?.burmeseTitle || '',
+          onProgress: (pct, stage) => {
+            jobState.progress = pct;
+            jobState.stage = stage;
+            persistJobs();
+          },
+        });
+
+        if (ep) {
+          episodeManager.update(ep.id, {
+            subtitles: {
+              ...(ep.subtitles || {}),
+              status: result.segments.length ? 'ready' : 'pending',
+              segments: result.segments,
+            },
+          });
+        }
+
+        jobState.status = 'done';
+        jobState.progress = 100;
+        jobState.stage = `Cleaned ${result.fixedCount} lines (${result.foreignFixed} foreign scripts fixed)!`;
+        jobState.outputs = result;
+        persistJobs();
+      } catch (err) {
+        jobState.status = 'error';
+        jobState.error = err.message || String(err);
+        jobState.stage = 'AI Pali Proofread failed';
+        persistJobs();
+      }
+    })();
   } catch (err) {
     res.status(500).json({ error: err.message || String(err) });
   }
