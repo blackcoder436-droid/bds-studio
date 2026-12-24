@@ -71,10 +71,49 @@ export default function V3UnifiedEditor({
   const [urlImportMsg, setUrlImportMsg] = useState('');
   const [verifyingAudio, setVerifyingAudio] = useState(false);
   const [audioVerifyResult, setAudioVerifyResult] = useState(episode?.audio?.verify || null);
+  const [trimOpen, setTrimOpen] = useState(false);
+  const [trimStartSec, setTrimStartSec] = useState(0);
+  const [trimEndSec, setTrimEndSec] = useState(Math.round(episode?.audio?.duration || 120));
+  const [trimName, setTrimName] = useState('');
+  const [trimBusy, setTrimBusy] = useState(false);
+  const [trimMsg, setTrimMsg] = useState('');
 
   useEffect(() => {
     setAudioVerifyResult(episode?.audio?.verify || null);
+    setTrimStartSec(0);
+    setTrimEndSec(Math.round(episode?.audio?.duration || 120));
   }, [episode.id, episode?.audio?.file]);
+
+  const handleTrimAudio = async () => {
+    if (!audio.file) return;
+    setTrimBusy(true);
+    setTrimMsg('');
+    try {
+      const resp = await fetch('/api/audio/trim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioFile: audio.file,
+          startSec: Number(trimStartSec) || 0,
+          endSec: Number(trimEndSec) || 0,
+          name: trimName.trim() || `${episode.burmeseTitle || 'dhamma'}_trimmed.mp3`,
+          episodeId: episode.id,
+          backupToDrive: true,
+        }),
+      });
+      const d = await resp.json();
+      if (!resp.ok) {
+        setTrimMsg(`Error: ${d.error || 'Trim failed'}`);
+        return;
+      }
+      setTrimMsg(`✅ Trimmed & attached (${d.duration}s)${d.driveBackup ? ' + Saved to 5TB Drive!' : ''}`);
+      if (onRefresh) await onRefresh();
+    } catch (err) {
+      setTrimMsg(`Error: ${err.message || String(err)}`);
+    } finally {
+      setTrimBusy(false);
+    }
+  };
 
   const handleVerifyAudio = async () => {
     if (!audio.file) return;
@@ -705,6 +744,14 @@ export default function V3UnifiedEditor({
                 URL
               </button>
               <button
+                className={`btn btn-xs ${trimOpen ? 'btn-primary' : ''}`}
+                disabled={!audio.file}
+                onClick={() => setTrimOpen((v) => !v)}
+                title="Trim Start / End of current MP3 and save as clean clip"
+              >
+                Trim
+              </button>
+              <button
                 className="btn btn-xs"
                 disabled={!audio.file || verifyingAudio}
                 onClick={handleVerifyAudio}
@@ -713,6 +760,51 @@ export default function V3UnifiedEditor({
                 {verifyingAudio ? 'Checking...' : 'Verify MP3'}
               </button>
             </div>
+            {trimOpen && audio.file && (
+              <div style={{ marginTop: 8, padding: 8, background: 'var(--panel-2)', borderRadius: 6, border: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div className="row" style={{ justifyContent: 'space-between', fontSize: 11.5 }}>
+                  <strong style={{ color: 'var(--gold)' }}>MP3 Trimmer (Start / End ဖြတ်သိမ်း)</strong>
+                  <span style={{ color: 'var(--muted)' }}>Playhead: {fmtTc(currentTime)}</span>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                  <div>
+                    <div className="row" style={{ justifyContent: 'space-between' }}>
+                      <label className="label">Start (sec)</label>
+                      <button className="btn btn-xs" style={{ padding: '1px 5px', fontSize: 10 }} onClick={() => setTrimStartSec(Number(currentTime.toFixed(1)))}>
+                        Use Playhead
+                      </button>
+                    </div>
+                    <input type="number" step="0.5" min={0} className="input" style={{ fontSize: 11.5, padding: '4px 6px' }} value={trimStartSec} onChange={(e) => setTrimStartSec(Number(e.target.value) || 0)} />
+                  </div>
+                  <div>
+                    <div className="row" style={{ justifyContent: 'space-between' }}>
+                      <label className="label">End (sec)</label>
+                      <button className="btn btn-xs" style={{ padding: '1px 5px', fontSize: 10 }} onClick={() => setTrimEndSec(Number(currentTime.toFixed(1)))}>
+                        Use Playhead
+                      </button>
+                    </div>
+                    <input type="number" step="0.5" min={1} className="input" style={{ fontSize: 11.5, padding: '4px 6px' }} value={trimEndSec} onChange={(e) => setTrimEndSec(Number(e.target.value) || 0)} />
+                  </div>
+                </div>
+                <div className="row" style={{ gap: 6 }}>
+                  <input
+                    className="input"
+                    style={{ fontSize: 11.5, padding: '4px 6px' }}
+                    value={trimName}
+                    onChange={(e) => setTrimName(e.target.value)}
+                    placeholder={`${episode.burmeseTitle || 'dhamma'}_trimmed.mp3`}
+                  />
+                  <button className="btn btn-primary btn-xs" disabled={trimBusy || trimEndSec <= trimStartSec + 1} onClick={handleTrimAudio}>
+                    {trimBusy ? 'Trimming...' : `Trim & Save (${Math.max(0, Math.round(trimEndSec - trimStartSec))}s)`}
+                  </button>
+                </div>
+                {trimMsg && (
+                  <div style={{ fontSize: 11, color: trimMsg.startsWith('Error') ? '#fca5a5' : '#4ade80' }}>
+                    {trimMsg}
+                  </div>
+                )}
+              </div>
+            )}
             {audioVerifyResult && (
               <div style={{ marginTop: 6, padding: '6px 8px', background: 'var(--panel-2)', borderRadius: 6, border: '1px solid var(--border)', fontSize: 11, lineHeight: 1.45 }}>
                 <div style={{ color: 'var(--gold)', fontWeight: 600 }}>

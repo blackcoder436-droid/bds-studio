@@ -1747,6 +1747,91 @@ app.post('/api/audio/verify', async (req, res) => {
   }
 });
 
+// MP3 Audio Trimmer (Start / End sec -> clean trimmed MP3 in Library + optional attach to Episode + 5TB Drive backup)
+app.post('/api/audio/trim', async (req, res) => {
+  try {
+    const audioFile = path.basename(String(req.body?.audioFile || ''));
+    const startSec = Math.max(0, Number(req.body?.startSec) || 0);
+    const endSec = Number(req.body?.endSec) || 0;
+    const customName = String(req.body?.name || '').trim();
+    const episodeId = String(req.body?.episodeId || '').trim();
+    const backupToDrive = req.body?.backupToDrive !== false;
+
+    if (!audioFile) return res.status(400).json({ error: 'audioFile is required' });
+    const srcPath = path.join(UPLOADS_DIR, audioFile);
+    if (!fs.existsSync(srcPath)) return res.status(404).json({ error: 'Source MP3 not found' });
+    if (endSec <= startSec + 1) {
+      return res.status(400).json({ error: 'End time must be at least 1 second after Start time.' });
+    }
+
+    const dur = Number((endSec - startSec).toFixed(2));
+    const filename = `audio-trim-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.mp3`;
+    const outPath = path.join(UPLOADS_DIR, filename);
+
+    await runFfmpeg([
+      '-y',
+      '-ss', String(startSec),
+      '-t', String(dur),
+      '-i', srcPath,
+      '-vn',
+      '-c:a', 'libmp3lame',
+      '-b:a', '192k',
+      '-ar', '44100',
+      outPath,
+    ]);
+
+    const realDur = Number(((await probeDuration(outPath)) || dur).toFixed(2));
+    const displayName = customName
+      ? (/\.mp3$/i.test(customName) ? customName : `${customName}.mp3`)
+      : `trimmed_${Math.round(startSec)}s_${Math.round(endSec)}s.mp3`;
+
+    libraryMeta[filename] = {
+      originalName: displayName,
+      trimmedFrom: audioFile,
+      mediaType: 'audio',
+      uploadedAt: Date.now(),
+    };
+    persistLibrary();
+
+    let episode = null;
+    if (episodeId) {
+      episode = episodeManager.update(episodeId, {
+        audio: {
+          status: 'ready',
+          file: filename,
+          url: `/uploads/${filename}`,
+          duration: realDur,
+        },
+      });
+    }
+
+    let driveBackup = null;
+    const origin = `${req.protocol}://${req.get('host')}`;
+    if (backupToDrive && youtubeManager.getStatus(origin).driveConnected) {
+      try {
+        driveBackup = await gdriveManager.archiveAudioToLibrary({
+          filePath: outPath,
+          displayName,
+          fallbackOrigin: origin,
+        });
+      } catch {}
+    }
+
+    res.json({
+      ok: true,
+      audio_id: filename,
+      filename,
+      url: `/uploads/${filename}`,
+      name: displayName,
+      duration: realDur,
+      driveBackup,
+      episode,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
+});
+
 app.get('/api/config', (_, res) => {
   const key = getGeminiKey();
   res.json({
