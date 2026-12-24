@@ -3,12 +3,11 @@ import path from 'path';
 import { createDiskStore } from './store.js';
 
 const ROOT_FOLDER_NAME = 'KyarYeikDhamma_Archive';
-const SUBFOLDERS = ['Final_Videos', 'Animations', 'Thumbnails', 'Subtitles'];
 
 export function createGoogleDriveManager(dataDir, youtubeManager) {
   const folderStore = createDiskStore(path.join(dataDir, 'gdrive_folders.json'), {
     rootId: '',
-    subfolders: {},
+    episodeFolders: {},
   });
 
   async function findOrCreateFolder(accessToken, name, parentId = '') {
@@ -51,21 +50,29 @@ export function createGoogleDriveManager(dataDir, youtubeManager) {
     return cj.id;
   }
 
-  async function ensureFolders(accessToken) {
+  async function ensureEpisodeFolder(accessToken, episode) {
     const cached = folderStore.read();
-    if (cached.rootId && SUBFOLDERS.every((sf) => cached.subfolders?.[sf])) {
-      return cached;
-    }
     const rootId = cached.rootId || (await findOrCreateFolder(accessToken, ROOT_FOLDER_NAME));
-    const subfolders = { ...(cached.subfolders || {}) };
-    for (const sf of SUBFOLDERS) {
-      if (!subfolders[sf]) {
-        subfolders[sf] = await findOrCreateFolder(accessToken, sf, rootId);
-      }
+    const episodeFolders = { ...(cached.episodeFolders || {}) };
+
+    const titleMm = String(episode.burmeseTitle || 'တရားတော်').replace(/[\\/:*?"<>|]/g, '').trim();
+    const titleEn = String(episode.englishSubtitle || '').replace(/[\\/:*?"<>|]/g, '').trim();
+    const folderName = titleEn
+      ? `${titleMm} — ${titleEn} (${episode.id})`
+      : `${titleMm} (${episode.id})`;
+
+    if (!episodeFolders[episode.id]) {
+      episodeFolders[episode.id] = await findOrCreateFolder(accessToken, folderName, rootId);
+      folderStore.write({ rootId, episodeFolders });
+    } else if (!cached.rootId) {
+      folderStore.write({ rootId, episodeFolders });
     }
-    const next = { rootId, subfolders };
-    folderStore.write(next);
-    return next;
+
+    return {
+      rootId,
+      episodeFolderId: episodeFolders[episode.id],
+      episodeFolderName: folderName,
+    };
   }
 
   async function uploadFileResumable(accessToken, filePath, targetName, mimeType, parentId) {
@@ -127,63 +134,66 @@ export function createGoogleDriveManager(dataDir, youtubeManager) {
     onProgress = () => {},
   }) {
     const accessToken = await youtubeManager.getValidAccessToken(fallbackOrigin);
-    onProgress(10, 'Preparing KyarYeikDhamma_Archive folders in 5TB Google Drive...');
-    const folders = await ensureFolders(accessToken);
+    onProgress(10, `Preparing folder "${episode.burmeseTitle}" in 5TB Google Drive...`);
+    const { episodeFolderId, episodeFolderName } = await ensureEpisodeFolder(accessToken, episode);
 
-    const safePrefix = `${episode.id}_${String(episode.englishSubtitle || 'dhamma').replace(/[^a-zA-Z0-9_-]/g, '_')}`;
     const prev = episode.archive || {};
+    const sameFolder = prev.episodeFolderId === episodeFolderId;
     const result = {
       status: 'archived',
-      rootFolderUrl: `https://drive.google.com/drive/folders/${folders.rootId}`,
-      video: prev.video || null,
-      animation: prev.animation || null,
-      thumbnail: prev.thumbnail || null,
-      mySrt: prev.mySrt || null,
-      enSrt: prev.enSrt || null,
+      episodeFolderId,
+      episodeFolderName,
+      rootFolderUrl: `https://drive.google.com/drive/folders/${episodeFolderId}`,
+      video: sameFolder ? (prev.video || null) : null,
+      animation: sameFolder ? (prev.animation || null) : null,
+      thumbnail: sameFolder ? (prev.thumbnail || null) : null,
+      mySrt: sameFolder ? (prev.mySrt || null) : null,
+      enSrt: sameFolder ? (prev.enSrt || null) : null,
       archivedAt: new Date().toISOString(),
     };
 
     if (videoPath && fs.existsSync(videoPath)) {
-      const vName = `${safePrefix}_${path.basename(videoPath)}`;
+      const vName = `final_${path.basename(videoPath)}`;
       if (result.video?.name !== vName) {
-        onProgress(30, `Uploading Final MP4 (${(fs.statSync(videoPath).size / 1048576).toFixed(1)} MB) to Google Drive...`);
-        result.video = await uploadFileResumable(accessToken, videoPath, vName, 'video/mp4', folders.subfolders.Final_Videos);
+        onProgress(30, `Uploading Final MP4 (${(fs.statSync(videoPath).size / 1048576).toFixed(1)} MB)...`);
+        result.video = await uploadFileResumable(accessToken, videoPath, vName, 'video/mp4', episodeFolderId);
       }
     }
 
     if (animationPath && fs.existsSync(animationPath)) {
-      const aName = `${safePrefix}_${path.basename(animationPath)}`;
+      const aName = `clean_animation_${path.basename(animationPath)}`;
       if (result.animation?.name !== aName) {
-        onProgress(65, 'Uploading Clean Animation Loop to Google Drive...');
-        result.animation = await uploadFileResumable(accessToken, animationPath, aName, 'video/mp4', folders.subfolders.Animations);
+        onProgress(65, 'Uploading Clean Animation Loop...');
+        result.animation = await uploadFileResumable(accessToken, animationPath, aName, 'video/mp4', episodeFolderId);
       }
     }
 
     if (thumbnailPath && fs.existsSync(thumbnailPath)) {
-      const tName = `${safePrefix}_${path.basename(thumbnailPath)}`;
+      const ext = path.extname(thumbnailPath) || '.png';
+      const tName = `thumbnail_1280x720${ext}`;
       if (result.thumbnail?.name !== tName) {
-        onProgress(82, 'Uploading 1280×720 Thumbnail PNG to Google Drive...');
-        const mime = thumbnailPath.toLowerCase().endsWith('.jpg') ? 'image/jpeg' : 'image/png';
-        result.thumbnail = await uploadFileResumable(accessToken, thumbnailPath, tName, mime, folders.subfolders.Thumbnails);
+        onProgress(82, 'Uploading 1280×720 Thumbnail...');
+        const mime = ext.toLowerCase() === '.jpg' ? 'image/jpeg' : 'image/png';
+        result.thumbnail = await uploadFileResumable(accessToken, thumbnailPath, tName, mime, episodeFolderId);
       }
     }
 
     if (mySrtPath && fs.existsSync(mySrtPath)) {
-      const sName = `${safePrefix}_${path.basename(mySrtPath)}`;
+      const sName = 'subtitles_my.srt';
       if (result.mySrt?.name !== sName) {
-        onProgress(92, 'Uploading Myanmar SRT Subtitles to Google Drive...');
-        result.mySrt = await uploadFileResumable(accessToken, mySrtPath, sName, 'text/plain', folders.subfolders.Subtitles);
+        onProgress(92, 'Uploading Myanmar SRT Subtitles...');
+        result.mySrt = await uploadFileResumable(accessToken, mySrtPath, sName, 'text/plain', episodeFolderId);
       }
     }
 
     if (enSrtPath && fs.existsSync(enSrtPath)) {
-      const eName = `${safePrefix}_${path.basename(enSrtPath)}`;
+      const eName = 'subtitles_en.srt';
       if (result.enSrt?.name !== eName) {
-        result.enSrt = await uploadFileResumable(accessToken, enSrtPath, eName, 'text/plain', folders.subfolders.Subtitles);
+        result.enSrt = await uploadFileResumable(accessToken, enSrtPath, eName, 'text/plain', episodeFolderId);
       }
     }
 
-    onProgress(100, 'Safely archived to 5TB Google Drive!');
+    onProgress(100, `Safely archived to "${episodeFolderName}"!`);
     return result;
   }
 
