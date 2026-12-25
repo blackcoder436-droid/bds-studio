@@ -422,6 +422,11 @@ export function createEpisodeManager(dataDir) {
         existing.production_status = existing.animation?.file ? 'uploaded' : 'pending';
         migrated = true;
       }
+      // Single-Sutta Paritta episodes default to 9 Rounds (long watch-hour repeat) until exported
+      if (existing.export?.status !== 'done' && !existing.youtube?.videoId && Number(existing.rounds || 1) === 1 && !existing._roundsUserSet) {
+        existing.rounds = 9;
+        migrated = true;
+      }
     } else {
       state.episodes.push({
         id: seed.id,
@@ -432,7 +437,7 @@ export function createEpisodeManager(dataDir) {
         sayadawName: 'မင်းကွန်းတိပိဋကဓရ ဆရာတော်ဘုရားကြီး',
         referenceText: '',
         templateId: 'tpl-kyar-yeik-default',
-        rounds: 1,
+        rounds: 9,
         approved: false,
         skipped: false,
         production_status: 'pending',

@@ -352,7 +352,7 @@ export default function V3UnifiedEditor({
           episodeId: episode.id,
           referenceText: (episode.referenceText || '').trim(),
           title: episode.burmeseTitle || '',
-          chunkMinutes: 2,
+          chunkMinutes: 1.5,
         }),
       });
       const d = await resp.json();
@@ -370,6 +370,9 @@ export default function V3UnifiedEditor({
             setAiSrtBusy(false);
             if (Array.isArray(jd.outputs?.segments)) {
               setSegments(jd.outputs.segments);
+            }
+            if (jd.outputs?.audit) {
+              setAuditReport(jd.outputs.audit);
             }
             if (onRefresh) onRefresh();
           } else if (jd.status === 'error') {
@@ -936,16 +939,24 @@ export default function V3UnifiedEditor({
   };
 
   const qaStats = useMemo(() => {
-    if (!subs.length) return { coveragePct: 0, warnIndices: [], lastEnd: 0 };
+    if (!subs.length) return { coveragePct: 0, warnIndices: [], foreignCount: 0, longTextCount: 0, lastEnd: 0 };
+    const foreignRe = /[\u0E00-\u0E7F\u0900-\u097F\u0D80-\u0DFF\u0E80-\u0EFF\u1780-\u17FFa-zA-Z]/;
     const warnIndices = [];
+    let foreignCount = 0;
+    let longTextCount = 0;
     for (let i = 0; i < subs.length; i++) {
+      const txt = String(subs[i].pali || '');
       const segDur = (subs[i].end || 0) - (subs[i].start || 0);
       const prevGap = i > 0 ? (subs[i].start || 0) - (subs[i - 1].end || 0) : 0;
-      if (segDur > 6.0 || prevGap > 3.0) warnIndices.push(i);
+      const isForeign = foreignRe.test(txt);
+      const isTooLongTxt = txt.length > 76;
+      if (isForeign) foreignCount++;
+      if (isTooLongTxt) longTextCount++;
+      if (segDur > 6.0 || prevGap > 3.0 || isForeign || isTooLongTxt) warnIndices.push(i);
     }
     const lastEnd = subs[subs.length - 1]?.end || 0;
     const coveragePct = Math.min(100, Math.round((lastEnd / Math.max(1, duration)) * 100));
-    return { coveragePct, warnIndices, lastEnd };
+    return { coveragePct, warnIndices, foreignCount, longTextCount, lastEnd };
   }, [subs, duration]);
 
   const jumpNextWarning = () => {
@@ -1629,7 +1640,7 @@ export default function V3UnifiedEditor({
               <select
                 className="select"
                 value={rounds}
-                onChange={(e) => onUpdateEpisode(episode.id, { rounds: Number(e.target.value) })}
+                onChange={(e) => onUpdateEpisode(episode.id, { rounds: Number(e.target.value), _roundsUserSet: true })}
               >
                 <option value={1}>1 Round ({fmtTc(duration)})</option>
                 <option value={3}>3 Rounds ({fmtLongDur(duration * 3)})</option>
@@ -1817,6 +1828,77 @@ export default function V3UnifiedEditor({
 
             {rightTab === 'export' && (
               <>
+          {/* Quick Multi-Round Repeat Selector (Default 9x for Single Sutta Long Watch-Hour Videos!) */}
+          <div className="asset-card" style={{ padding: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className="row" style={{ justifyContent: 'space-between' }}>
+              <strong style={{ fontSize: 12, color: 'var(--gold)' }}>Repeat Rounds (အခေါက်ရေ ရွေးရန်)</strong>
+              <span className="pill ok" style={{ fontSize: 11 }}>
+                Total: {fmtLongDur(totalOutputDuration)} ({rounds}x)
+              </span>
+            </div>
+            <div className="row" style={{ gap: 5 }}>
+              {[1, 3, 9, 27, 108].map((r) => (
+                <button
+                  key={r}
+                  className={`btn btn-xs ${rounds === r ? 'btn-primary' : ''}`}
+                  style={{ flex: 1, fontWeight: r === 9 ? 700 : 500 }}
+                  onClick={() => onUpdateEpisode(episode.id, { rounds: r, _roundsUserSet: true })}
+                >
+                  {r}x{r === 9 ? ' ⭐' : ''}
+                </button>
+              ))}
+            </div>
+            <div style={{ fontSize: 11, color: 'var(--muted)' }}>
+              {rounds > 1
+                ? `✅ Round 1 ကို Subtitle အပြည့် render ပြီး ${rounds} ခေါက် (${fmtLongDur(totalOutputDuration)}) ကို 0ms drift နဲ့ အလိုအလျောက် ဆက်ပေးပါမယ်။`
+                : '💡 တစ်သုတ်ချင်း video တွေအတွက် 9x (၉ ခေါက် ~20–30 min) ရွေးထုတ်ရင် YouTube Watch Hour အများကြီး ပိုတက်ပါတယ်။'}
+            </div>
+          </div>
+
+          {/* Pre-Export Subtitle Quality Gate (Prevents Thai typos, >6s drift, or 4-line box overflow!) */}
+          {subs.length > 0 && (
+            <div
+              className="asset-card"
+              style={{
+                padding: 10,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+                borderColor:
+                  qaStats.foreignCount > 0 || qaStats.longTextCount > 0 || qaStats.warnIndices.length > 0
+                    ? 'rgba(245, 158, 11, 0.5)'
+                    : 'rgba(34, 197, 94, 0.45)',
+              }}
+            >
+              <strong style={{ fontSize: 12, color: qaStats.warnIndices.length ? '#fcd34d' : '#4ade80' }}>
+                {qaStats.warnIndices.length === 0
+                  ? '✅ Pre-Export Subtitle Quality: 100% Clean!'
+                  : `⚠ Pre-Export Quality Check: ${qaStats.warnIndices.length} issue(s) found`}
+              </strong>
+              <div className="row" style={{ gap: 5, fontSize: 11 }}>
+                <span className={`pill ${qaStats.foreignCount === 0 ? 'ok' : ''}`}>
+                  {qaStats.foreignCount === 0 ? '✅ 0 Thai/Foreign' : `⚠ ${qaStats.foreignCount} Foreign/Thai`}
+                </span>
+                <span className={`pill ${qaStats.longTextCount === 0 ? 'ok' : ''}`}>
+                  {qaStats.longTextCount === 0 ? '✅ 0 Box Overflow' : `⚠ ${qaStats.longTextCount} Too Long (>76ch)`}
+                </span>
+                <span className={`pill ${qaStats.coveragePct >= 90 ? 'ok' : ''}`}>Coverage: {qaStats.coveragePct}%</span>
+              </div>
+              {(qaStats.foreignCount > 0 || qaStats.longTextCount > 0 || qaStats.warnIndices.length > 0) && (
+                <div className="row" style={{ gap: 6, marginTop: 2 }}>
+                  {qaStats.foreignCount > 0 && (
+                    <button className="btn btn-primary btn-xs" disabled={cleanPaliBusy} onClick={runCleanPaliProofread}>
+                      {cleanPaliBusy ? 'Fixing...' : 'Fix Thai/Pali Typos'}
+                    </button>
+                  )}
+                  <button className="btn btn-xs" style={{ borderColor: '#34d399', color: '#6ee7b7' }} disabled={auditBusy} onClick={runAutoAuditAndFix}>
+                    <Wand2 size={11} /> {auditBusy ? 'Fixing...' : 'Auto-Audit & Fix All'}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* 1-Click 1080p Export */}
           <button
             className="btn btn-primary"

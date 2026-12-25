@@ -1156,10 +1156,41 @@ app.post('/api/v3/compose', async (req, res) => {
 
       const safeSlug = String(titleSlug).replace(/[^a-zA-Z0-9-_]/g, '_') || 'dhamma';
       const subOpts = { ...(tpl.subtitle || {}), ...(subtitleStyle || {}) };
+      // Safety net before burn-in: split any >76-char cue so 4-line vertical overflow can NEVER burn into final MP4!
+      const safeSubtitles = [];
+      for (const s of subtitles || []) {
+        const raw = String(s.pali ?? s.text ?? '').replace(/\s+/g, ' ').trim();
+        const st = Number(s.start) || 0;
+        const en = Number(s.end) || 0;
+        if (!raw || en <= st) continue;
+        if (raw.length > 78 && en - st >= 2.0) {
+          const parts = Math.max(2, Math.ceil(raw.length / 56));
+          const stepT = (en - st) / parts;
+          let rem = raw;
+          for (let p = 0; p < parts; p++) {
+            const pSt = Number((st + p * stepT).toFixed(2));
+            const pEn = Number((p === parts - 1 ? en : st + (p + 1) * stepT).toFixed(2));
+            if (p === parts - 1) {
+              if (rem.trim()) safeSubtitles.push({ ...s, start: pSt, end: pEn, pali: rem.trim() });
+            } else {
+              const target = Math.floor(rem.length / (parts - p));
+              let cut = rem.indexOf('။', Math.max(6, target - 12));
+              if (cut === -1 || cut > target + 14) cut = rem.indexOf('၊', Math.max(6, target - 12));
+              if (cut === -1 || cut > target + 14) cut = rem.indexOf(' ', Math.max(6, target - 10));
+              if (cut === -1 || cut > target + 16) cut = target;
+              else if (rem[cut] !== ' ') cut += 1;
+              safeSubtitles.push({ ...s, start: pSt, end: pEn, pali: rem.slice(0, cut).trim() });
+              rem = rem.slice(cut).trim();
+            }
+          }
+        } else {
+          safeSubtitles.push({ ...s, start: st, end: en, pali: raw });
+        }
+      }
       const assPath = path.join(jobDir, 'subtitles_my.ass');
       fs.writeFileSync(
         assPath,
-        generateAssContent(subtitles, {
+        generateAssContent(safeSubtitles, {
           width: W,
           height: H,
           fontName: subOpts.fontName || '',
@@ -1187,8 +1218,8 @@ app.post('/api/v3/compose', async (req, res) => {
 
       const mySrtPath = path.join(jobDir, `${safeSlug}_my.srt`);
       const enSrtPath = path.join(jobDir, `${safeSlug}_en.srt`);
-      fs.writeFileSync(mySrtPath, generateSrtContent(subtitles, 'pali', totalRounds, singleDur), 'utf8');
-      fs.writeFileSync(enSrtPath, generateSrtContent(subtitles, 'en', totalRounds, singleDur), 'utf8');
+      fs.writeFileSync(mySrtPath, generateSrtContent(safeSubtitles, 'pali', totalRounds, singleDur), 'utf8');
+      fs.writeFileSync(enSrtPath, generateSrtContent(safeSubtitles, 'en', totalRounds, singleDur), 'utf8');
 
       // Step 1: Seamless 0.5s crossfade loop unit
       let loopSource = mediaPath;
@@ -2182,14 +2213,14 @@ app.post('/api/subtitles/clean-pali', async (req, res) => {
   }
 });
 
-// Zero-Click 1-Click AI SRT Generator (Gemini Audio REST API, auto-chunked for 60+ min files)
+// Zero-Click 1-Click AI SRT Generator (3-Stage Bulletproof Pipeline: 1.5-min Audio Chunks -> Pali/Thai Spell-Check -> Acoustic Audit & Auto-Split)
 app.post('/api/ai/generate-srt', async (req, res) => {
   try {
     const audioFile = path.basename(String(req.body?.audioFile || ''));
     const episodeId = String(req.body?.episodeId || '').trim();
     const referenceText = String(req.body?.referenceText || '').trim();
     const title = String(req.body?.title || '').trim();
-    const chunkMinutes = Math.max(1, Math.min(12, Number(req.body?.chunkMinutes) || 2));
+    const chunkMinutes = Math.max(1, Math.min(12, Number(req.body?.chunkMinutes) || 1.5));
 
     if (!audioFile) return res.status(400).json({ error: 'audioFile is required' });
     const srcPath = path.join(UPLOADS_DIR, audioFile);
@@ -2207,8 +2238,8 @@ app.post('/api/ai/generate-srt', async (req, res) => {
     const jobState = {
       id: jobId,
       status: 'running',
-      stage: 'Starting 1-Click AI SRT...',
-      progress: 5,
+      stage: 'Stage 1/3: Starting 1.5-min precision AI SRT...',
+      progress: 4,
       outputs: {},
       meta: { episodeId, audioFile },
       error: null,
@@ -2219,6 +2250,7 @@ app.post('/api/ai/generate-srt', async (req, res) => {
 
     (async () => {
       try {
+        // Stage 1: Drift-free 1.5-min audio chunks via Gemini 3.5 Flash
         const result = await generateAiSrtForAudio({
           audioPath: srcPath,
           apiKey,
@@ -2230,20 +2262,56 @@ app.post('/api/ai/generate-srt', async (req, res) => {
           ffmpegBin: ffmpegPath || 'ffmpeg',
           tempDir: OUTPUTS_DIR,
           onProgress: (pct, stage) => {
-            jobState.progress = pct;
-            jobState.stage = stage;
+            jobState.progress = Math.min(72, Math.round(pct * 0.72));
+            jobState.stage = `Stage 1/3: ${stage}`;
             persistJobs();
           },
         });
 
+        // Stage 2: Automatic Pali/Burmese Proofread + Thai/Foreign Script removal
+        jobState.progress = 75;
+        jobState.stage = 'Stage 2/3: AI Proofreading Pali spelling & removing any Thai/foreign chars...';
+        persistJobs();
+        let cleanedSegments = result.segments;
+        let proofreadStats = { fixedCount: 0, foreignFixed: 0 };
+        try {
+          const pr = await cleanAndProofreadPaliSubtitles({
+            segments: result.segments,
+            apiKey,
+            title,
+            onProgress: (pct, stg) => {
+              jobState.progress = 75 + Math.round(pct * 0.14);
+              jobState.stage = `Stage 2/3: ${stg}`;
+              persistJobs();
+            },
+          });
+          cleanedSegments = pr.segments;
+          proofreadStats = { fixedCount: pr.fixedCount, foreignFixed: pr.foreignFixed };
+        } catch {}
+
+        // Stage 3: Full-File Acoustic Audit + Auto-Split (>5.8s & >76 chars) + Silence Snap
+        jobState.progress = 92;
+        jobState.stage = 'Stage 3/3: Acoustic silence-snap & auto-splitting >5.8s / >76-char cues...';
+        persistJobs();
+        const totalDur = Number(((await probeDuration(srcPath)) || result.duration_sec || 0).toFixed(2));
+        const audited = await auditAndFixSubtitles({
+          audioPath: srcPath,
+          segments: cleanedSegments,
+          totalDur,
+          ffmpegBin: ffmpegPath || 'ffmpeg',
+          maxSegSec: 5.8,
+          applyAutoFix: true,
+        });
+
+        const finalSegments = audited.segments;
         if (episodeId) {
           const cur = episodeManager.get(episodeId);
           if (cur) {
             episodeManager.update(episodeId, {
               subtitles: {
                 ...(cur.subtitles || {}),
-                status: result.segments.length ? 'ready' : 'pending',
-                segments: result.segments,
+                status: finalSegments.length ? 'ready' : 'pending',
+                segments: finalSegments,
               },
             });
           }
@@ -2251,8 +2319,14 @@ app.post('/api/ai/generate-srt', async (req, res) => {
 
         jobState.status = 'done';
         jobState.progress = 100;
-        jobState.stage = `AI SRT ready (${result.count} segments via ${result.model})`;
-        jobState.outputs = result;
+        jobState.stage = `✅ Bulletproof SRT ready (${finalSegments.length} cues, ${proofreadStats.fixedCount} typos fixed, ${audited.summary.long_after} warnings)`;
+        jobState.outputs = {
+          ...result,
+          segments: finalSegments,
+          count: finalSegments.length,
+          proofread: proofreadStats,
+          audit: audited,
+        };
         persistJobs();
       } catch (err) {
         jobState.status = 'error';

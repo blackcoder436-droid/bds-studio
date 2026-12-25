@@ -17,9 +17,16 @@ import {
 
 function fmtChapterTime(sec) {
   const s = Math.max(0, Math.floor(Number(sec) || 0));
-  const m = Math.floor(s / 60);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
   const r = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
   return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
+function toBurmeseDigits(num) {
+  const map = ['၀', '၁', '၂', '၃', '၄', '၅', '၆', '၇', '၈', '၉'];
+  return String(num).replace(/\d/g, (d) => map[Number(d)]);
 }
 
 function buildAutoYouTubeMetadata(ep) {
@@ -27,9 +34,18 @@ function buildAutoYouTubeMetadata(ep) {
   const titleEn = ep.englishSubtitle || 'DHAMMA';
   const sayadaw = ep.sayadawName || 'မင်းကွန်းတိပိဋကဓရ ဆရာတော်ဘုရားကြီး';
   const segs = ep.subtitles?.segments || [];
+  const rounds = Math.max(1, Number(ep.rounds) || 1);
+  const singleDur = Number(ep.audio?.duration) || (segs.length ? segs[segs.length - 1].end : 120);
 
   let chapters = '00:00 အစ';
-  if (segs.length >= 10) {
+  if (rounds > 1 && singleDur > 10) {
+    const step = rounds > 27 ? Math.ceil(rounds / 18) : 1;
+    const lines = [];
+    for (let r = 0; r < rounds; r += step) {
+      lines.push(`${fmtChapterTime(r * singleDur)} အခေါက် (${toBurmeseDigits(r + 1)}) — ${titleMy}`);
+    }
+    chapters = lines.join('\n');
+  } else if (segs.length >= 10) {
     const midIdx = Math.floor(segs.length / 2);
     const introEnd = segs.findIndex((s) => /ကရဏီယ|နမော/i.test(s.pali || s.text || ''));
     const lines = ['00:00 နိဒါန်း'];
@@ -43,15 +59,16 @@ function buildAutoYouTubeMetadata(ep) {
     chapters = lines.join('\n');
   }
 
-  const rounds = Number(ep.rounds) || 1;
-  const roundsLabel = rounds > 1 ? ` (${rounds} ခေါက်)` : '';
-  const title = `${titleMy}${roundsLabel} ပါဠိတော် (မြန်မာစာတန်းထိုး) | ${sayadaw} | ${titleEn}`;
+  const burmeseRounds = toBurmeseDigits(rounds);
+  const roundsTitleMy = rounds > 1 ? ` (${burmeseRounds}) ကြိမ် ရွတ်ဖတ်ပူဇော်ခြင်း` : ' ပါဠိတော်';
+  const roundsTitleEn = rounds > 1 ? ` (${rounds} ROUNDS)` : '';
+  const title = `${titleMy}${roundsTitleMy} (မြန်မာစာတန်းထိုး) | ${sayadaw} | ${titleEn}${roundsTitleEn}`;
   const description = [
-    `🙏 ${titleMy}${roundsLabel} ပါဠိတော် — ${sayadaw} ရွတ်ဖတ်ပူဇော်တော်မူအပ်သော တရားတော် (မြန်မာစာတန်းထိုးအပြည့်အစုံ)။`,
+    `🙏 ${titleMy}${roundsTitleMy} — ${sayadaw} ရွတ်ဖတ်ပူဇော်တော်မူအပ်သော တရားတော် (မြန်မာစာတန်းထိုးအပြည့်အစုံ)။`,
     '',
     'နံနက်အိပ်ရာထ၊ ညအိပ်ရာဝင်ချိန်များတွင် စိတ်အေးချမ်းသာစွာ နာယူကြည်ညို၍ ကုသိုလ်တရား ပွားများနိုင်ကြပါစေ။',
     '',
-    '⏱️ Chapters',
+    rounds > 1 ? `⏱️ အခေါက်အလိုက် အချိန်ဇယား (${burmeseRounds} ကြိမ် Chapters)` : '⏱️ Chapters',
     chapters,
     '',
     `🎙️ ရွတ်ဖတ်ပူဇော်သူ: ${sayadaw}`,
@@ -61,11 +78,12 @@ function buildAutoYouTubeMetadata(ep) {
     '📩 Copyright / ဆက်သွယ်ရန်: myokoaung.dev@gmail.com',
     '(မူပိုင်ခွင့်ဆိုင်ရာ ကိစ္စရပ်များရှိပါက အထက်ပါ email သို့ ဆက်သွယ်ပေးပါရန် မေတ္တာရပ်ခံအပ်ပါသည်။)',
     '',
-    `#${titleMy.replace(/\s+/g, '')} #${titleEn.replace(/\s+/g, '')} #တရားတော်များ #ကြာရိပ်ဓမ္မ #MyanmarDhamma`,
+    `#${titleMy.replace(/\s+/g, '')} #${titleEn.replace(/\s+/g, '')} ${rounds > 1 ? `#${burmeseRounds}ခေါက် #${rounds}Rounds ` : ''}#တရားတော်များ #ကြာရိပ်ဓမ္မ #MyanmarDhamma`,
   ].join('\n');
 
   const tags = [
     titleMy,
+    ...(rounds > 1 ? [`${titleMy} ${burmeseRounds} ခေါက်`, `${titleMy} ${burmeseRounds} ကြိမ်`, `${titleEn} ${rounds} rounds`, 'နံနက်ခင်းပရိတ်', 'ညအိပ်ရာဝင်တရား'] : []),
     titleEn,
     sayadaw,
     'တရားတော်များ',
