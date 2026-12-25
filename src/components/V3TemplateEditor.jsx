@@ -54,7 +54,7 @@ export default function V3TemplateEditor({
 
   return (
     <div className="hub-page" style={{ padding: '14px 18px' }}>
-      <div style={{ display: 'grid', gridTemplateColumns: '320px 1fr', gap: 16, alignItems: 'start' }}>
+      <div className="v3-sidebar-grid">
         {/* Left: Saved Templates List */}
         <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <strong style={{ fontSize: 14, color: 'var(--gold)', display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -132,7 +132,7 @@ export default function V3TemplateEditor({
             </div>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
+          <div className="v3-two-col">
             {/* Loop & Fades */}
             <div className="asset-card" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
               <strong style={{ fontSize: 12.5 }}>1. Animation Loop &amp; Intro/Outro Fade</strong>

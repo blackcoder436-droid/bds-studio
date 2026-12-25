@@ -271,7 +271,7 @@ export default function V3PublishHub({
 
   return (
     <div className="hub-page" style={{ padding: '14px 18px' }}>
-      <div style={{ display: 'grid', gridTemplateColumns: '1.1fr 0.9fr', gap: 16, alignItems: 'start' }}>
+      <div className="v3-split-even">
         {/* LEFT: Final Video Player + Saved Thumbnail + Captions Check */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <div className="card">
@@ -304,7 +304,7 @@ export default function V3PublishHub({
             )}
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
+          <div className="v3-two-col">
             {/* Thumbnail Card */}
             <div className="card">
               <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>

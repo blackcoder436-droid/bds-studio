@@ -270,7 +270,7 @@ export default function V3AnimationReview({
         </div>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: '1.25fr 0.75fr', gap: 16, alignItems: 'start' }}>
+      <div className="v3-split-grid">
         {/* Left: Full 16:9 Clean Animation Player + Approval Gate */}
         <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div

@@ -242,51 +242,22 @@ export default function App() {
           <span className="pill">ADMIN V3</span>
         </div>
 
-        <nav className="row" style={{ gap: 4 }}>
+        <nav className="topbar-nav">
           {[
-            { id: 'queue', label: `Production Queue (${episodes.length})`, icon: ListChecks },
-            { id: 'anim', label: '1. Animation Review', icon: Film },
+            { id: 'queue', label: `Queue (${episodes.length})`, icon: ListChecks },
+            { id: 'anim', label: '1. Animation', icon: Film },
             { id: 'editor', label: '2. 3-in-1 Editor', icon: Sliders },
             { id: 'thumbnail', label: '3. Thumbnail', icon: ImageIcon },
-            { id: 'publish', label: '4. Publish (YouTube)', icon: Youtube },
+            { id: 'publish', label: '4. Publish', icon: Youtube },
             { id: 'aiops', label: 'AI Ops', icon: Activity },
             { id: 'templates', label: 'Templates', icon: Layers },
           ].map((t) => {
             const Icon = t.icon;
-            if (authState.checked && authState.required && !authState.authenticated) {
-    return (
-      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--bg)', padding: 20 }}>
-        <form className="card" onSubmit={handleLogin} style={{ width: '100%', maxWidth: 380, display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div className="row" style={{ gap: 8 }}>
-            <Lock size={18} color="var(--gold)" />
-            <strong style={{ fontSize: 16, color: 'var(--gold)' }}>ကြာရိပ်ဓမ္မ Studio — Admin Login</strong>
-          </div>
-          <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-            Enter your Studio Admin Password (set via <code>STUDIO_ADMIN_PASSWORD</code> in VPS <code>.env</code>).
-          </div>
-          <input
-            type="password"
-            className="input"
-            value={loginPw}
-            onChange={(e) => setLoginPw(e.target.value)}
-            placeholder="Admin Password"
-            autoFocus
-            required
-          />
-          {loginErr && <div style={{ color: '#fca5a5', fontSize: 12 }}>{loginErr}</div>}
-          <button type="submit" className="btn btn-primary" style={{ width: '100%' }}>
-            Sign In
-          </button>
-        </form>
-      </div>
-    );
-  }
-
-  return (
+            return (
               <button
                 key={t.id}
                 className={`btn btn-xs ${view === t.id ? 'btn-primary' : ''}`}
-                style={{ padding: '6px 11px', fontSize: 12 }}
+                style={{ padding: '6px 10px', fontSize: 12 }}
                 onClick={() => setView(t.id)}
               >
                 <Icon size={13} /> {t.label}
@@ -295,11 +266,11 @@ export default function App() {
           })}
         </nav>
 
-        <div className="row">
-          <span className="pill ok">
+        <div className="row topbar-status-pills" style={{ gap: 6 }}>
+          <span className="pill ok pill-hide-mobile">
             <span className="pill-dot" /> MCP
           </span>
-          <span className={`pill ${health.whisperConfigured ? 'ok' : ''}`}>
+          <span className={`pill pill-hide-mobile ${health.whisperConfigured ? 'ok' : ''}`}>
             <Cpu size={11} /> Whisper
           </span>
           <button className="btn btn-xs" onClick={() => setMcpOpen(true)}>

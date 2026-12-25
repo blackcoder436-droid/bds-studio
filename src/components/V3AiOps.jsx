@@ -62,7 +62,7 @@ export default function V3AiOps() {
   return (
     <div className="hub-page" style={{ padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: 14 }}>
       {/* Top Bar: Standard Version + VPS Disk Monitor */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 1fr', gap: 14 }}>
+      <div className="v3-split-even">
         <div className="card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
           <div>
             <strong style={{ fontSize: 15, color: 'var(--gold)', display: 'flex', alignItems: 'center', gap: 7 }}>

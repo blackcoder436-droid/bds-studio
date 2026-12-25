@@ -599,12 +599,13 @@ export default function V3ThumbnailEditor({
     logoEnabled, logoSize, logoOpacity, logoX, logoY, showGuides,
   ]);
 
-  // Direct Canvas Drag Handlers (move Text or Logo with mouse!)
+  // Direct Canvas Drag Handlers (Mouse + Mobile Touch support for moving Text or Logo!)
   const getCanvasCoords = (e) => {
     const rect = bigCanvasRef.current.getBoundingClientRect();
+    const pt = e.touches?.[0] || e.changedTouches?.[0] || e;
     return {
-      x: ((e.clientX - rect.left) / rect.width) * 1280,
-      y: ((e.clientY - rect.top) / rect.height) * 720,
+      x: ((pt.clientX - rect.left) / rect.width) * 1280,
+      y: ((pt.clientY - rect.top) / rect.height) * 720,
     };
   };
 
@@ -773,7 +774,7 @@ export default function V3ThumbnailEditor({
         </div>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: '1.25fr 0.75fr', gap: 16, alignItems: 'start' }}>
+      <div className="v3-split-grid">
         {/* Left: Interactive 1280x720 WYSIWYG Canvas + Phone Preview */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <div className="card">
@@ -803,12 +804,16 @@ export default function V3ThumbnailEditor({
               onMouseMove={handleMouseMove}
               onMouseUp={handleMouseUp}
               onMouseLeave={handleMouseUp}
+              onTouchStart={(e) => { handleMouseDown(e); }}
+              onTouchMove={(e) => { handleMouseMove(e); }}
+              onTouchEnd={handleMouseUp}
               style={{
                 width: '100%',
                 height: 'auto',
                 borderRadius: 8,
                 border: '1px solid var(--border)',
                 cursor: isDragging ? 'grabbing' : 'grab',
+                touchAction: 'none',
                 display: 'block',
               }}
             />

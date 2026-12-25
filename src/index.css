@@ -727,6 +727,65 @@ body,
   justify-content: flex-end;
 }
 
+/* ===== UNIVERSAL RESPONSIVE GRIDS FOR ALL STUDIO PAGES ===== */
+.v3-split-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.v3-split-even {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.v3-sidebar-grid {
+  display: grid;
+  grid-template-columns: 320px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.v3-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.v3-three-col {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.v3-queue-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 440px), 1fr));
+  gap: 12px;
+}
+
+.topbar-nav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.topbar-nav::-webkit-scrollbar {
+  display: none;
+}
+
+.topbar-nav .btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 @media (max-width: 1024px) {
   html,
   body,
@@ -738,6 +797,10 @@ body,
     overflow-y: auto;
   }
 
+  .hub-page {
+    padding: 10px 10px 28px !important;
+  }
+
   .topbar {
     height: auto;
     min-height: 48px;
@@ -746,15 +809,32 @@ body,
     gap: 8px;
   }
 
-  .topbar > div {
-    max-width: 100%;
-    overflow-x: auto;
+  .topbar-nav {
+    order: 3;
+    width: 100%;
+    padding-bottom: 2px;
+  }
+
+  .topbar-status-pills .pill-hide-mobile {
+    display: none;
+  }
+
+  .v3-split-grid,
+  .v3-split-even,
+  .v3-sidebar-grid,
+  .v3-two-col {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .v3-three-col {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .v3-editor-page {
     height: auto;
     overflow: visible;
-    padding: 8px 10px 24px;
+    padding: 8px 10px 28px;
   }
 
   .v3-editor-shell {
@@ -804,5 +884,30 @@ body,
 
   .v3-sub-row .v3-sub-actions {
     margin-left: auto;
+  }
+}
+
+@media (max-width: 600px) {
+  .brand-name {
+    font-size: 13px;
+  }
+
+  .btn-xs {
+    padding: 6px 9px;
+    font-size: 11.5px;
+    min-height: 30px;
+  }
+
+  .v3-tab-btn {
+    padding: 8px 6px;
+    font-size: 11.5px;
+  }
+
+  .v3-three-col {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .card {
+    padding: 10px;
   }
 }

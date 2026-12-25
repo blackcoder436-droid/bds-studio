@@ -1977,7 +1977,7 @@ export default function V3UnifiedEditor({
               <span style={{ fontSize: 11, color: 'var(--muted)' }}>Vertical Funnel</span>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+            <div className="v3-three-col">
               <div>
                 <label className="label">Start (sec)</label>
                 <input

@@ -302,7 +302,7 @@ export default function V3ProductionQueue({
             <button className="btn btn-xs" onClick={() => setStdOpen(false)}>Close</button>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1.5fr 0.7fr', gap: 14, alignItems: 'start' }}>
+          <div className="v3-split-grid">
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <textarea
                 className="textarea"
@@ -415,8 +415,8 @@ export default function V3ProductionQueue({
         </form>
       )}
 
-      {/* 2-Column BDS Broadcast-Style Episode Cards */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(520px, 1fr))', gap: 14 }}>
+      {/* Responsive Episode Cards Grid */}
+      <div className="v3-queue-grid">
         {visible.map((ep) => {
           const prodStatus = ep.production_status || (ep.approved ? 'approved' : 'pending');
           const animStatus = ep.animation?.status || 'pending';
