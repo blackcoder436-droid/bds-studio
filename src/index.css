@@ -815,8 +815,9 @@ body,
     padding-bottom: 2px;
   }
 
+  .pill-hide-mobile,
   .topbar-status-pills .pill-hide-mobile {
-    display: none;
+    display: none !important;
   }
 
   .v3-split-grid,

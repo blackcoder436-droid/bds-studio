@@ -48,12 +48,15 @@ export default function V3UnifiedEditor({
 }) {
   const audioRef = useRef(null);
   const videoRef = useRef(null);
+  const previewStageRef = useRef(null);
   const waveRef = useRef(null);
   const subRowRefs = useRef({});
 
   const [rightTab, setRightTab] = useState('subtitles'); // 'subtitles' | 'style' | 'export'
   const [autoFollow, setAutoFollow] = useState(true);
   const [subSearch, setSubSearch] = useState('');
+  const [moreToolsOpen, setMoreToolsOpen] = useState(false);
+  const [previewWidth, setPreviewWidth] = useState(720);
 
   const [peaks, setPeaks] = useState([]);
   const [currentTime, setCurrentTime] = useState(0);
@@ -683,6 +686,30 @@ export default function V3UnifiedEditor({
   const duration = audio.duration || 130;
   const totalOutputDuration = duration * rounds;
 
+  // Measure real 16:9 preview container width so subtitles scale identically to 1920x1080 MP4 on ALL devices (Phone, Tablet, Desktop, 4K)!
+  useEffect(() => {
+    const el = previewStageRef.current;
+    if (!el) return;
+    const updateW = () => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 40) setPreviewWidth(w);
+    };
+    updateW();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateW) : null;
+    if (ro) ro.observe(el);
+    window.addEventListener('resize', updateW);
+    return () => {
+      if (ro) ro.disconnect();
+      window.removeEventListener('resize', updateW);
+    };
+  }, []);
+
+  const stageScale = Math.max(0.14, previewWidth / 1920);
+  const cyclePlaybackSpeed = () => {
+    const next = playbackSpeed === 1 ? 1.5 : playbackSpeed === 1.5 ? 2 : 1;
+    changePlaybackSpeed(next);
+  };
+
   // Fetch lightweight 2KB server-side waveform peaks (zero 90MB download & zero Chrome cache-lock deadlock!)
   useEffect(() => {
     if (!audio.file) {
@@ -1126,52 +1153,45 @@ export default function V3UnifiedEditor({
     <div className="v3-editor-page">
       {audio.url && <audio key={audio.url} ref={audioRef} src={audio.url} preload="metadata" />}
 
-      {/* Top Episode Header */}
-      <div className="row" style={{ justifyContent: 'space-between', flexShrink: 0 }}>
-        <div className="row" style={{ gap: 6 }}>
-          <button className="btn btn-xs" onClick={onBackToQueue}>
-            <ArrowLeft size={13} /> Queue
+      {/* Clean Single-Line Episode Header */}
+      <div className="row" style={{ justifyContent: 'space-between', flexShrink: 0, flexWrap: 'nowrap', gap: 6 }}>
+        <div className="row" style={{ gap: 6, flexWrap: 'nowrap', minWidth: 0, flex: 1 }}>
+          <button className="btn btn-xs" onClick={onBackToQueue} style={{ flexShrink: 0 }}>
+            <ArrowLeft size={13} />
           </button>
-          <strong className="font-serif-my" style={{ fontSize: 14.5, color: 'var(--gold)' }}>
-            3-in-1 Editor — {episode.burmeseTitle}
+          <strong
+            className="font-serif-my"
+            style={{ fontSize: 14, color: 'var(--gold)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+          >
+            {episode.burmeseTitle}
           </strong>
-          <span className={`pill ${anim.status === 'approved' ? 'ok' : ''}`}>Anim: {anim.status || 'pending'}</span>
-          <span className={`pill ${audio.status === 'ready' ? 'ok' : ''}`}>
-            MP3: {audio.duration ? fmtTc(audio.duration) : 'pending'}
+          <span className={`pill pill-hide-mobile ${audio.status === 'ready' ? 'ok' : ''}`}>
+            {audio.duration ? fmtTc(audio.duration) : 'No MP3'}
           </span>
-          <span className={`pill ${subs.length ? 'ok' : ''}`}>Subs: {subs.length}</span>
+          <span className={`pill pill-hide-mobile ${subs.length ? 'ok' : ''}`}>Subs: {subs.length}</span>
         </div>
 
-        <button className="btn btn-xs" onClick={onOpenThumbnail}>
-          Next: Phone HD Thumbnail →
+        <button className="btn btn-xs" onClick={onOpenThumbnail} style={{ flexShrink: 0 }}>
+          Thumbnail →
         </button>
       </div>
 
-      {/* PRO SPLIT-SCREEN (Desktop) + STICKY VIDEO (Mobile) */}
+      {/* PRO SPLIT-SCREEN (Desktop) + CLEAN STICKY PLAYER (Mobile) */}
       <div className="v3-editor-shell">
-        {/* LEFT COLUMN: Sticky 16:9 Live Preview + Active Cue + Waveform + Quick Spot-Check */}
+        {/* LEFT COLUMN: Clean 16:9 Synced Video Player + Compact Scrubber + Waveform */}
         <div className="v3-preview-col">
           <div className="v3-video-sticky-mobile">
-            <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: 8 }}>
-              <div className="row" style={{ justifyContent: 'space-between', gap: 6 }}>
-                <strong style={{ fontSize: 12.5, color: 'var(--gold)' }}>
-                  Synced Video Player {isBuffering ? '(Buffering...)' : '(Click Video / Space = Play-Pause)'}
-                </strong>
-                {audioErr && <span style={{ fontSize: 11, color: '#fca5a5' }}>{audioErr}</span>}
-                <button className="btn btn-xs" onClick={verifyBurnInFrame} disabled={burnBusy}>
-                  <Eye size={12} /> {burnBusy ? '...' : 'Verify Burn-in Frame'}
-                </button>
-              </div>
-
-              {/* Real Interactive 16:9 Video Player Stage */}
+            <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: 6 }}>
+              {/* Real Interactive 16:9 Video Player Stage (True 1920p Proportional Scaling!) */}
               <div
+                ref={previewStageRef}
                 onClick={togglePlay}
                 style={{
                   position: 'relative',
                   width: '100%',
                   aspectRatio: '16 / 9',
                   background: '#000',
-                  borderRadius: 8,
+                  borderRadius: 7,
                   overflow: 'hidden',
                   border: '1px solid var(--border)',
                   cursor: 'pointer',
@@ -1191,7 +1211,31 @@ export default function V3UnifiedEditor({
                   />
                 )}
 
-                {/* Center Play Badge when Paused */}
+                {/* Subtle Top-Right Verify Frame Pill (doesn't waste vertical height!) */}
+                <button
+                  className="btn btn-xs"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    verifyBurnInFrame();
+                  }}
+                  disabled={burnBusy}
+                  style={{
+                    position: 'absolute',
+                    top: 6,
+                    right: 6,
+                    background: 'rgba(10,10,16,0.72)',
+                    borderColor: 'rgba(255,255,255,0.18)',
+                    padding: '3px 7px',
+                    fontSize: 10,
+                    minHeight: 24,
+                    backdropFilter: 'blur(4px)',
+                  }}
+                  title="Verify Real FFmpeg HarfBuzz Burn-in Frame"
+                >
+                  <Eye size={11} /> {burnBusy ? '...' : 'Verify'}
+                </button>
+
+                {/* Compact Center Play Badge when Paused */}
                 {!isPlaying && (
                   <div
                     style={{
@@ -1200,88 +1244,95 @@ export default function V3UnifiedEditor({
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'center',
-                      background: 'rgba(0, 0, 0, 0.22)',
+                      background: 'rgba(0, 0, 0, 0.16)',
                       pointerEvents: 'none',
                     }}
                   >
                     <div
                       style={{
-                        width: 54,
-                        height: 54,
+                        width: 40,
+                        height: 40,
                         borderRadius: '50%',
-                        background: 'rgba(6, 182, 212, 0.85)',
+                        background: 'rgba(6, 182, 212, 0.86)',
                         color: '#fff',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        boxShadow: '0 8px 28px rgba(0,0,0,0.55)',
+                        boxShadow: '0 6px 20px rgba(0,0,0,0.5)',
                       }}
                     >
-                      <Play size={24} style={{ marginLeft: 3 }} />
+                      <Play size={18} style={{ marginLeft: 2 }} />
                     </div>
                   </div>
                 )}
 
                 {displaySub?.pali && (
                   <div
-                style={{
-                  position: 'absolute',
-                  left: 0,
-                  right: 0,
-                  ...(subStyle.position === 'top'
-                    ? { top: `${Math.round((subStyle.marginV / 1080) * 100)}%` }
-                    : subStyle.position === 'center'
-                      ? { top: '50%', transform: 'translateY(-50%)' }
-                      : { bottom: `${Math.round((subStyle.marginV / 1080) * 100)}%` }),
-                  display: 'flex',
-                  justifyContent: 'center',
-                  alignItems: 'center',
-                  padding: '0 4%',
-                  pointerEvents: 'none',
-                }}
-              >
-                <span
-                  style={{
-                    display: 'inline-block',
-                    textAlign: 'center',
-                    maxWidth: '92%',
-                    fontFamily: `"${subStyle.fontName}", "Padauk", "Noto Serif Myanmar", "Noto Sans Myanmar", sans-serif`,
-                    fontSize: `${Math.round(subStyle.fontSize * 0.34)}px`,
-                    fontWeight: subStyle.bold ? 700 : 400,
-                    fontStyle: subStyle.italic ? 'italic' : 'normal',
-                    lineHeight: subStyle.lineHeight,
-                    letterSpacing: `${subStyle.letterSpacing}px`,
-                    color: subStyle.textColor,
-                    padding: subStyle.boxEnabled
-                      ? `${Math.round(subStyle.boxPadding * 0.48)}px ${Math.round(subStyle.boxPadding * 0.95)}px`
-                      : '4px 10px',
-                    borderRadius: `${subStyle.boxRadius}px`,
-                    background: subStyle.boxEnabled
-                      ? hexToRgba(subStyle.boxColor, subStyle.boxOpacity)
-                      : 'transparent',
-                    textShadow: subStyle.boxEnabled
-                      ? '0 1px 4px rgba(0,0,0,0.65)'
-                      : `0 2px 8px ${subStyle.outlineColor}, 0 0 3px ${subStyle.outlineColor}`,
-                  }}
-                >
-                  {displaySub?.pali}
-                </span>
-              </div>
-            )}
+                    style={{
+                      position: 'absolute',
+                      left: 0,
+                      right: 0,
+                      ...(subStyle.position === 'top'
+                        ? { top: `${(subStyle.marginV * stageScale).toFixed(1)}px` }
+                        : subStyle.position === 'center'
+                          ? { top: '50%', transform: 'translateY(-50%)' }
+                          : { bottom: `${(subStyle.marginV * stageScale).toFixed(1)}px` }),
+                      display: 'flex',
+                      justifyContent: 'center',
+                      alignItems: 'center',
+                      padding: `0 ${(48 * stageScale).toFixed(1)}px`,
+                      pointerEvents: 'none',
+                    }}
+                  >
+                    <span
+                      style={{
+                        display: 'inline-block',
+                        textAlign: 'center',
+                        maxWidth: '92%',
+                        fontFamily: `"${subStyle.fontName}", "Padauk", "Noto Serif Myanmar", "Noto Sans Myanmar", sans-serif`,
+                        fontSize: `${(subStyle.fontSize * 0.96 * stageScale).toFixed(1)}px`,
+                        fontWeight: subStyle.bold ? 700 : 400,
+                        fontStyle: subStyle.italic ? 'italic' : 'normal',
+                        lineHeight: subStyle.lineHeight,
+                        letterSpacing: `${(subStyle.letterSpacing * stageScale).toFixed(1)}px`,
+                        color: subStyle.textColor,
+                        padding: subStyle.boxEnabled
+                          ? `${(subStyle.boxPadding * 0.55 * stageScale).toFixed(1)}px ${(subStyle.boxPadding * 1.45 * stageScale).toFixed(1)}px`
+                          : `${(4 * stageScale).toFixed(1)}px ${(10 * stageScale).toFixed(1)}px`,
+                        borderRadius: `${(subStyle.boxRadius * 1.5 * stageScale).toFixed(1)}px`,
+                        background: subStyle.boxEnabled
+                          ? hexToRgba(subStyle.boxColor, subStyle.boxOpacity)
+                          : 'transparent',
+                        textShadow: subStyle.boxEnabled
+                          ? '0 1px 3px rgba(0,0,0,0.65)'
+                          : `0 1px 6px ${subStyle.outlineColor}`,
+                      }}
+                    >
+                      {displaySub?.pali}
+                    </span>
+                  </div>
+                )}
               </div>
 
-              {/* Built-in Pro Video Player Scrubber & Transport Bar */}
-              <div
-                style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 6,
-                  padding: '6px 8px',
-                  background: '#0c0c12',
-                  borderRadius: 7,
-                  border: '1px solid var(--border)',
-                }}
-              >
+              {/* Single-Row Clean Video Scrubber + Transport Controls */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '2px 2px' }}>
+                <button
+                  className="btn btn-primary btn-xs"
+                  onClick={togglePlay}
+                  disabled={!audio.url}
+                  style={{ padding: '4px 8px', minHeight: 28, flexShrink: 0 }}
+                  title="Play / Pause (Space)"
+                >
+                  {isPlaying ? <Pause size={12} /> : <Play size={12} />}
+                </button>
+                <button
+                  className="btn btn-xs"
+                  onClick={() => seekAndPlay(Math.max(0, currentTime - 5), isPlaying)}
+                  style={{ padding: '4px 6px', minHeight: 28, flexShrink: 0 }}
+                  title="-5s"
+                >
+                  <SkipBack size={11} />
+                </button>
                 <input
                   type="range"
                   min={0}
@@ -1289,117 +1340,94 @@ export default function V3UnifiedEditor({
                   step={0.1}
                   value={Math.min(duration, currentTime)}
                   onChange={(e) => seekAndPlay(parseFloat(e.target.value) || 0, isPlaying)}
-                  style={{ width: '100%', accentColor: '#22d3ee', cursor: 'pointer', margin: 0 }}
+                  style={{ flex: 1, minWidth: 60, accentColor: '#22d3ee', cursor: 'pointer', margin: 0 }}
                 />
-                <div className="row" style={{ justifyContent: 'space-between', gap: 6 }}>
-                  <div className="row" style={{ gap: 4 }}>
-                    <button className="btn btn-primary btn-xs" onClick={togglePlay} disabled={!audio.url} title="Play / Pause (Space)">
-                      {isPlaying ? <Pause size={12} /> : <Play size={12} />}
-                    </button>
-                    <button className="btn btn-xs" onClick={() => seekAndPlay(Math.max(0, currentTime - 5), isPlaying)} title="Back 5s (←)">
-                      <SkipBack size={11} /> -5s
-                    </button>
-                    <button className="btn btn-xs" onClick={() => seekAndPlay(Math.min(duration, currentTime + 5), isPlaying)} title="Forward 5s (→)">
-                      +5s <SkipForward size={11} />
-                    </button>
-                    <span style={{ fontSize: 11.5, fontFamily: 'monospace', color: 'var(--text)', marginLeft: 4 }}>
-                      {fmtTc(currentTime)} / {fmtTc(duration)}
-                    </span>
-                  </div>
-
-                  <div className="row" style={{ gap: 4 }}>
-                    <button className="btn btn-xs" onClick={toggleMute} title="Mute / Unmute" style={{ padding: '3px 6px' }}>
-                      {isMuted ? <VolumeX size={12} /> : <Volume2 size={12} />}
-                    </button>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={isMuted ? 0 : volume}
-                      onChange={(e) => changeVolume(parseFloat(e.target.value))}
-                      style={{ width: 54, accentColor: '#f5c26b' }}
-                    />
-                    {[1, 1.5, 2].map((spd) => (
-                      <button
-                        key={spd}
-                        className={`btn btn-xs ${playbackSpeed === spd ? 'btn-primary' : ''}`}
-                        style={{ padding: '2px 6px', fontSize: 10.5 }}
-                        onClick={() => changePlaybackSpeed(spd)}
-                      >
-                        {spd}x
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                <button
+                  className="btn btn-xs"
+                  onClick={() => seekAndPlay(Math.min(duration, currentTime + 5), isPlaying)}
+                  style={{ padding: '4px 6px', minHeight: 28, flexShrink: 0 }}
+                  title="+5s"
+                >
+                  <SkipForward size={11} />
+                </button>
+                <span style={{ fontSize: 10.5, fontFamily: 'monospace', color: 'var(--muted)', whiteSpace: 'nowrap', flexShrink: 0 }}>
+                  {fmtTc(currentTime)}/{fmtTc(duration)}
+                </span>
+                <button
+                  className="btn btn-xs"
+                  onClick={cyclePlaybackSpeed}
+                  style={{ padding: '3px 6px', fontSize: 10.5, minHeight: 26, flexShrink: 0 }}
+                  title="Tap to switch speed (1x / 1.5x / 2x)"
+                >
+                  {playbackSpeed}x
+                </button>
+                <button
+                  className="btn btn-xs pill-hide-mobile"
+                  onClick={toggleMute}
+                  style={{ padding: '3px 6px', minHeight: 26, flexShrink: 0 }}
+                  title="Mute / Unmute"
+                >
+                  {isMuted ? <VolumeX size={12} /> : <Volume2 size={12} />}
+                </button>
               </div>
 
-              {/* Live Active Cue + Instant Start/End Sync Buttons */}
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 6,
-                  padding: '5px 8px',
-                  background: 'var(--panel-2)',
-                  borderRadius: 6,
-                  border: `1px solid ${activeIdx >= 0 ? 'rgba(74, 222, 128, 0.35)' : 'var(--border)'}`,
-                  fontSize: 11.5,
-                  flexWrap: 'wrap',
-                }}
-              >
-                <span style={{ color: activeIdx >= 0 ? '#4ade80' : 'var(--gold)', fontWeight: 700, whiteSpace: 'nowrap' }}>
-                  {activeIdx >= 0
-                    ? `LIVE #${activeIdx + 1} (${fmtTc(activeSub.start)}–${fmtTc(activeSub.end)})`
-                    : displayIdx >= 0
-                      ? `GAP (nearest #${displayIdx + 1})`
-                      : 'No Cue'}
-                </span>
-                <span
-                  className="font-serif-my"
+              {(isBuffering || audioErr) && (
+                <div style={{ fontSize: 11, color: audioErr ? '#fca5a5' : 'var(--gold)', padding: '0 4px' }}>
+                  {audioErr || 'Buffering audio...'}
+                </div>
+              )}
+
+              {/* Slim Active Cue Strip + Quick Start/End Snap */}
+              {displayIdx >= 0 && (
+                <div
                   style={{
-                    color: 'var(--text)',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                    flex: 1,
-                    minWidth: 120,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 6,
+                    padding: '4px 7px',
+                    background: 'var(--panel-2)',
+                    borderRadius: 6,
+                    fontSize: 11,
                   }}
                 >
-                  {activeSub?.pali || (displayIdx >= 0 ? `(Pause/Gap) ${subs[displayIdx]?.pali || ''}` : 'Play နှိပ်ပြီး စစ်ဆေးပါ')}
-                </span>
-                {displayIdx >= 0 && (
-                  <div className="row" style={{ gap: 4 }}>
-                    <button
-                      className="btn btn-xs"
-                      style={{ padding: '2px 6px', fontSize: 10.5 }}
-                      onClick={() => snapCueBoundaryHere('start')}
-                      title={`Set #${displayIdx + 1} start time to current playhead (${fmtTc(currentTime)})`}
-                    >
-                      Set Start
-                    </button>
-                    <button
-                      className="btn btn-xs"
-                      style={{ padding: '2px 6px', fontSize: 10.5 }}
-                      onClick={() => snapCueBoundaryHere('end')}
-                      title={`Set #${displayIdx + 1} end time to current playhead (${fmtTc(currentTime)})`}
-                    >
-                      Set End
-                    </button>
-                  </div>
-                )}
-              </div>
+                  <span style={{ color: activeIdx >= 0 ? '#4ade80' : 'var(--gold)', fontWeight: 700, whiteSpace: 'nowrap' }}>
+                    #{displayIdx + 1}
+                  </span>
+                  <span
+                    className="font-serif-my"
+                    style={{ color: 'var(--text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}
+                  >
+                    {activeSub?.pali || subs[displayIdx]?.pali}
+                  </span>
+                  <button
+                    className="btn btn-xs"
+                    style={{ padding: '2px 6px', fontSize: 10, minHeight: 22 }}
+                    onClick={() => snapCueBoundaryHere('start')}
+                    title="Set start here"
+                  >
+                    Start
+                  </button>
+                  <button
+                    className="btn btn-xs"
+                    style={{ padding: '2px 6px', fontSize: 10, minHeight: 22 }}
+                    onClick={() => snapCueBoundaryHere('end')}
+                    title="Set end here"
+                  >
+                    End
+                  </button>
+                </div>
+              )}
             </div>
           </div>
 
-          {/* Interactive Waveform + 5-Point Quick Spot-Check (Always under Video!) */}
-          <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {/* Compact Waveform + Spot-Check (Desktop & Mobile) */}
+          <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: 8 }}>
             <canvas
               ref={waveRef}
               width={1200}
-              height={64}
-              style={{ width: '100%', height: 64, borderRadius: 7, border: '1px solid var(--border)', cursor: 'pointer' }}
+              height={46}
+              style={{ width: '100%', height: 46, borderRadius: 6, border: '1px solid var(--border)', cursor: 'pointer' }}
               onClick={(e) => {
                 const rect = e.currentTarget.getBoundingClientRect();
                 const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
@@ -1408,40 +1436,39 @@ export default function V3UnifiedEditor({
             />
 
             {subs.length > 0 && (
-              <div className="row" style={{ justifyContent: 'space-between', gap: 6 }}>
-                <div className="row" style={{ gap: 4 }}>
-                  <span style={{ color: 'var(--gold)', fontWeight: 700, fontSize: 11 }}>Spot-Check:</span>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4, overflowX: 'auto' }}>
+                <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
                   {[
-                    { label: 'Start', pct: 0.01 },
+                    { label: '0%', pct: 0.01 },
                     { label: '25%', pct: 0.25 },
                     { label: '50%', pct: 0.5 },
                     { label: '75%', pct: 0.75 },
-                    { label: 'End', pct: 0.96 },
+                    { label: '96%', pct: 0.96 },
                   ].map((pt) => (
                     <button
                       key={pt.label}
                       className="btn btn-xs"
-                      style={{ padding: '2px 6px', fontSize: 10.5 }}
+                      style={{ padding: '2px 6px', fontSize: 10, minHeight: 24 }}
                       onClick={() => seekAndPlay(duration * pt.pct, true)}
                     >
-                      ▶ {pt.label}
+                      {pt.label}
                     </button>
                   ))}
                 </div>
-                <div className="row" style={{ gap: 5 }}>
+                <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
                   <span className={`pill ${qaStats.coveragePct >= 90 ? 'ok' : ''}`} style={{ fontSize: 10 }}>
                     {qaStats.coveragePct}%
                   </span>
                   {qaStats.warnIndices.length > 0 ? (
                     <button
                       className="btn btn-xs"
-                      style={{ borderColor: '#ef4444', color: '#fca5a5', padding: '2px 7px', fontSize: 10.5 }}
+                      style={{ borderColor: '#ef4444', color: '#fca5a5', padding: '2px 6px', fontSize: 10, minHeight: 24 }}
                       onClick={jumpNextWarning}
                     >
-                      ⚠ {qaStats.warnIndices.length} Warn
+                      ⚠ {qaStats.warnIndices.length}
                     </button>
                   ) : (
-                    <span className="pill ok" style={{ fontSize: 10 }}>✅ 0 Warn</span>
+                    <span className="pill ok" style={{ fontSize: 10 }}>✓ OK</span>
                   )}
                 </div>
               </div>
@@ -2073,9 +2100,9 @@ export default function V3UnifiedEditor({
 
             {rightTab === 'subtitles' && (
               <>
-        {/* SUBTITLES TAB: AI SRT + Upload + Search + Auto-Follow Live List */}
-        <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
-          <div className="row" style={{ flexWrap: 'wrap', gap: 5 }}>
+        {/* CLEAN SUBTITLES TOOLBAR: 2 Primary Actions + Collapsible More Tools */}
+        <div className="row" style={{ justifyContent: 'space-between', gap: 6 }}>
+          <div className="row" style={{ gap: 5, flex: 1 }}>
             <button
               className="btn btn-xs"
               style={{
@@ -2086,9 +2113,9 @@ export default function V3UnifiedEditor({
               }}
               disabled={!audio.file || aiSrtBusy}
               onClick={runAiSrt}
-              title="1-Click Auto-Chunked AI SRT (Gemini 3.5 Flash / Flash-Lite — handles 1-4h MP3s with 0% VPS load)"
+              title="1-Click Bulletproof AI SRT (1.5m chunks + Auto Pali Proofread + Auto-Split)"
             >
-              <Sparkles size={12} /> {aiSrtBusy ? aiSrtJob?.stage || 'AI Generating SRT...' : '1-Click AI SRT'}
+              <Sparkles size={12} /> {aiSrtBusy ? 'Generating...' : '1-Click AI SRT'}
             </button>
             <button
               className="btn btn-xs"
@@ -2100,15 +2127,35 @@ export default function V3UnifiedEditor({
               }}
               disabled={!audio.file || !subs.length || auditBusy}
               onClick={runAutoAuditAndFix}
-              title="Scan entire MP3 acoustically: auto-split all >6s cues, snap drifted timings to real speech, and report any missing speech gaps"
+              title="Auto-split >6s/>76ch cues + acoustic timing snap + audit"
             >
-              <Wand2 size={12} /> {auditBusy ? 'Auditing & Fixing...' : 'Auto-Audit & Fix All'}
+              <Wand2 size={12} /> {auditBusy ? 'Fixing...' : 'Auto-Fix All'}
             </button>
+            <button
+              className={`btn btn-xs ${moreToolsOpen ? 'btn-primary' : ''}`}
+              onClick={() => setMoreToolsOpen((v) => !v)}
+            >
+              Tools {moreToolsOpen ? '▴' : '▾'}
+            </button>
+          </div>
+          <button
+            className={`btn btn-xs ${autoFollow ? 'btn-primary' : ''}`}
+            onClick={() => setAutoFollow((v) => !v)}
+            title="Auto-scroll subtitle list to follow video"
+          >
+            Sync: {autoFollow ? 'ON' : 'OFF'}
+          </button>
+        </div>
+
+        {moreToolsOpen && (
+          <div
+            className="asset-card"
+            style={{ padding: 8, display: 'flex', flexWrap: 'wrap', gap: 5, background: 'var(--panel-2)' }}
+          >
             <button
               className={`btn btn-xs ${rangeOpen ? 'btn-primary' : ''}`}
               disabled={!audio.file || rangeBusy}
               onClick={() => setRangeOpen((v) => !v)}
-              title="Re-transcribe ONLY a bad time range (e.g. 50m–63m) in 1-min precision chunks without touching the rest"
             >
               {rangeBusy ? 'Fixing Range...' : 'Fix Time Range'}
             </button>
@@ -2116,30 +2163,11 @@ export default function V3UnifiedEditor({
               className="btn btn-xs"
               disabled={!subs.length || cleanPaliBusy}
               onClick={runCleanPaliProofread}
-              title="AI Proofread all subtitles: fixes Thai/foreign letters (e.g. อัต -> အတ္တ) & Pali typos while keeping exact timestamps"
             >
-              {cleanPaliBusy ? 'Cleaning Pali...' : 'Fix Pali / Typos'}
+              {cleanPaliBusy ? 'Cleaning...' : 'Fix Pali / Typos'}
             </button>
-            <button
-              className={`btn btn-xs ${keyOpen ? 'btn-primary' : ''}`}
-              onClick={() => setKeyOpen((v) => !v)}
-              title={hasGeminiKey ? `Gemini Key Saved (${maskedKey})` : 'Set Gemini API Key'}
-            >
-              <KeyRound size={11} /> {hasGeminiKey ? 'API Ready' : 'Set API Key'}
-            </button>
-            <button
-              className="btn btn-xs"
-              onClick={openGeminiWebWithPrompt}
-              title="Copies Burmese/Pali SRT prompt and opens Gemini Web Chat"
-            >
-              <ExternalLink size={11} /> {copiedPrompt ? 'Copied!' : 'Gemini Web'}
-            </button>
-            <label
-              className="btn btn-primary btn-xs"
-              style={{ cursor: 'pointer', fontWeight: 700 }}
-              title="Upload .srt file directly from Gemini Web Chat"
-            >
-              <Upload size={12} /> Upload .SRT File
+            <label className="btn btn-xs" style={{ cursor: 'pointer' }}>
+              <Upload size={11} /> Upload .SRT
               <input
                 type="file"
                 accept=".srt,.vtt,.txt,.json"
@@ -2151,23 +2179,18 @@ export default function V3UnifiedEditor({
                 }}
               />
             </label>
-            <button
-              className={`btn btn-xs ${importOpen ? 'btn-primary' : ''}`}
-              onClick={() => setImportOpen((v) => !v)}
-              title="Download/Split MP3 chunks, Paste SRT/JSON, or Append with Time Offset"
-            >
-              <FileText size={12} /> Paste SRT / Split MP3
+            <button className={`btn btn-xs ${importOpen ? 'btn-primary' : ''}`} onClick={() => setImportOpen((v) => !v)}>
+              <FileText size={11} /> Paste / Split MP3
             </button>
-            <button
-              className="btn btn-xs"
-              onClick={copyMasterBrainMcpPrompt}
-              title="Copy MCP command for Master Brain (Muse AI) to push SRT directly"
-            >
-              <Copy size={11} /> {copiedMcpPrompt ? 'Copied MCP Cmd!' : 'Master Brain MCP'}
+            <button className="btn btn-xs" onClick={openGeminiWebWithPrompt}>
+              <ExternalLink size={11} /> {copiedPrompt ? 'Copied!' : 'Gemini Web'}
             </button>
-          </div>
-
-          <div className="row">
+            <button className={`btn btn-xs ${keyOpen ? 'btn-primary' : ''}`} onClick={() => setKeyOpen((v) => !v)}>
+              <KeyRound size={11} /> {hasGeminiKey ? 'API Ready' : 'API Key'}
+            </button>
+            <button className="btn btn-xs" onClick={copyMasterBrainMcpPrompt}>
+              <Copy size={11} /> {copiedMcpPrompt ? 'Copied!' : 'MCP'}
+            </button>
             <button
               className="btn btn-xs"
               onClick={() =>
@@ -2204,10 +2227,10 @@ export default function V3UnifiedEditor({
                 setSegments([...subs, { id: `seg-${Date.now()}`, start: st, end: Number((st + 3.5).toFixed(1)), pali: '', en: '' }]);
               }}
             >
-              <Plus size={12} /> Add
+              <Plus size={11} /> Add
             </button>
           </div>
-        </div>
+        )}
 
         {keyOpen && (
           <div className="asset-card" style={{ padding: 10, display: 'flex', flexDirection: 'column', gap: 6, borderColor: 'rgba(56, 189, 248, 0.45)' }}>
@@ -2559,25 +2582,16 @@ export default function V3UnifiedEditor({
           </div>
         )}
 
-        {/* Search + Auto-Follow Toggle */}
-        <div className="row" style={{ gap: 6 }}>
-          <div style={{ position: 'relative', flex: 1 }}>
-            <Search size={12} style={{ position: 'absolute', left: 8, top: '50%', transform: 'translateY(-50%)', color: 'var(--muted)' }} />
-            <input
-              className="input"
-              style={{ padding: '5px 8px 5px 26px', fontSize: 12 }}
-              placeholder="စာသား သို့မဟုတ် #နံပါတ် ရှာရန် (ဥပမာ #50)..."
-              value={subSearch}
-              onChange={(e) => setSubSearch(e.target.value)}
-            />
-          </div>
-          <button
-            className={`btn btn-xs ${autoFollow ? 'btn-primary' : ''}`}
-            onClick={() => setAutoFollow((v) => !v)}
-            title="Auto-scroll subtitle list to follow active video audio"
-          >
-            Auto-Follow: {autoFollow ? 'ON' : 'OFF'}
-          </button>
+        {/* Clean Search Input */}
+        <div style={{ position: 'relative' }}>
+          <Search size={12} style={{ position: 'absolute', left: 8, top: '50%', transform: 'translateY(-50%)', color: 'var(--muted)' }} />
+          <input
+            className="input"
+            style={{ padding: '5px 8px 5px 26px', fontSize: 12 }}
+            placeholder="စာသား သို့မဟုတ် #နံပါတ် ရှာရန် (ဥပမာ #50)..."
+            value={subSearch}
+            onChange={(e) => setSubSearch(e.target.value)}
+          />
         </div>
 
         <div className="v3-sub-list">
