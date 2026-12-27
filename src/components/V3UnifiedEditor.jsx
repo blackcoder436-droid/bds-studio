@@ -111,6 +111,7 @@ export default function V3UnifiedEditor({
 
   const [exportJob, setExportJob] = useState(null);
   const [exporting, setExporting] = useState(false);
+  const [exportResolution, setExportResolution] = useState('1080p'); // '1080p' (~5Mbps) | '720p' (~2.5Mbps)
 
   // 9:16 YouTube Shorts vertical export state
   const [shortStart, setShortStart] = useState(21);
@@ -381,7 +382,14 @@ export default function V3UnifiedEditor({
           } else if (jd.status === 'error') {
             clearInterval(poll);
             setAiSrtBusy(false);
+            if (Array.isArray(jd.outputs?.segments) && jd.outputs.segments.length) {
+              setSegments(jd.outputs.segments);
+            }
+            if (jd.outputs?.audit) {
+              setAuditReport(jd.outputs.audit);
+            }
             setAiSrtErr(jd.error || 'AI SRT failed');
+            if (onRefresh) onRefresh();
           }
         } catch (e) {
           clearInterval(poll);
@@ -1072,18 +1080,20 @@ export default function V3UnifiedEditor({
   const startExport = async () => {
     if (!anim.file || !audio.file) return;
     setExporting(true);
-    setExportJob({ status: 'queued', stage: 'Starting 1080p V3 Compose...', progress: 5 });
+    setExportJob({ status: 'queued', stage: `Starting ${exportResolution} V3 Compose...`, progress: 5 });
     try {
       const resp = await fetch('/api/v3/compose', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          episodeId: episode.id,
           audioFile: audio.file,
           mediaFile: anim.file,
           subtitles: subs,
           templateId: episode.templateId,
           subtitleStyle: subStyle,
           rounds,
+          resolution: exportResolution,
           titleSlug: episode.englishSubtitle || episode.id,
         }),
       });
@@ -1105,6 +1115,11 @@ export default function V3UnifiedEditor({
               downloadVideoUrl: jd.outputs.downloadVideoUrl,
               mySrtUrl: jd.outputs.downloadMySrtUrl,
               enSrtUrl: jd.outputs.downloadEnSrtUrl,
+              frameCheckSheetUrl: jd.outputs.frameCheckSheetUrl || '',
+              frameCheckPoints: jd.outputs.frameCheckPoints || [],
+              resolution: jd.meta?.resolution || '',
+              resolutionLabel: jd.meta?.resolutionLabel || exportResolution,
+              fileSizeBytes: jd.meta?.fileSizeBytes || 0,
             },
           });
           onRefresh();
@@ -1970,20 +1985,48 @@ export default function V3UnifiedEditor({
             </div>
           )}
 
-          {/* 1-Click 1080p Export */}
+          {/* Resolution & Bitrate Selector (Prevents 680MB bloated MP4s) */}
+          <div className="asset-card" style={{ padding: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div className="row" style={{ justifyContent: 'space-between' }}>
+              <strong style={{ fontSize: 12, color: 'var(--gold)' }}>Resolution &amp; Bitrate Cap</strong>
+              <span style={{ fontSize: 11, color: 'var(--muted)' }}>5-Point Frame Check Gate ON</span>
+            </div>
+            <div className="row" style={{ gap: 6 }}>
+              {[
+                { id: '1080p', label: '1080p Full HD (~5 Mbps)' },
+                { id: '720p', label: '720p Compact (~2.5 Mbps)' },
+              ].map((opt) => (
+                <button
+                  key={opt.id}
+                  className={`btn btn-xs ${exportResolution === opt.id ? 'btn-primary' : ''}`}
+                  style={{ flex: 1 }}
+                  onClick={() => setExportResolution(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* 1-Click Export (Blocked automatically if foreign_chars > 0) */}
           <button
             className="btn btn-primary"
             style={{
               width: '100%',
               padding: '10px 14px',
-              background: 'linear-gradient(135deg, #d97706, #f5c26b)',
-              color: '#181004',
-              borderColor: '#f5c26b',
+              background: qaStats.foreignCount > 0 ? '#7f1d1d' : 'linear-gradient(135deg, #d97706, #f5c26b)',
+              color: qaStats.foreignCount > 0 ? '#fecaca' : '#181004',
+              borderColor: qaStats.foreignCount > 0 ? '#ef4444' : '#f5c26b',
             }}
-            disabled={!anim.file || !audio.file || exporting}
+            disabled={!anim.file || !audio.file || exporting || qaStats.foreignCount > 0}
             onClick={startExport}
           >
-            <Film size={15} /> {exporting ? 'Composing 1080p MP4...' : `Export 1080p Dhamma MP4 (${rounds}x)`}
+            <Film size={15} />{' '}
+            {qaStats.foreignCount > 0
+              ? `Blocked: Fix ${qaStats.foreignCount} Foreign/Thai Cue(s) First`
+              : exporting
+                ? `Composing ${exportResolution} MP4...`
+                : `Export ${exportResolution} Dhamma MP4 (${rounds}x)`}
           </button>
 
           {exportJob && (
@@ -1999,12 +2042,15 @@ export default function V3UnifiedEditor({
             </div>
           )}
 
-          {/* INSTANT IN-BROWSER FINAL RESULT PLAYER (NO DOWNLOAD NEEDED!) */}
+          {/* INSTANT IN-BROWSER FINAL RESULT PLAYER + 5-POINT FRAME-CHECK SHEET */}
           {(exportJob?.outputs?.finalVideoUrl || episode.export?.videoUrl) && (
             <div className="asset-card" style={{ padding: 10, borderColor: 'rgba(34, 197, 94, 0.4)' }}>
               <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
                 <span className="pill ok" style={{ fontSize: 11 }}>
-                  Final 1080p Result Ready — Watch Directly
+                  Final {exportJob?.meta?.resolutionLabel || episode.export?.resolutionLabel || exportResolution} Ready
+                  {(exportJob?.meta?.fileSizeBytes || episode.export?.fileSizeBytes)
+                    ? ` · ${((exportJob?.meta?.fileSizeBytes || episode.export?.fileSizeBytes) / 1048576).toFixed(1)} MB`
+                    : ''}
                 </span>
                 {onOpenPublish && (
                   <button className="btn btn-gold btn-xs" onClick={onOpenPublish}>
@@ -2037,7 +2083,33 @@ export default function V3UnifiedEditor({
                     <Download size={12} /> EN .SRT
                   </a>
                 )}
+                <a className="btn btn-xs" href={`/api/episodes/${encodeURIComponent(episode.id)}/proofread-list`} download>
+                  <Download size={12} /> Proofread List (.txt)
+                </a>
               </div>
+
+              {(exportJob?.outputs?.frameCheckSheetUrl || episode.export?.frameCheckSheetUrl) && (
+                <div style={{ marginTop: 10, paddingTop: 8, borderTop: '1px solid var(--border)' }}>
+                  <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+                    <strong style={{ fontSize: 11.5, color: '#34d399' }}>
+                      ✅ 5-Point Frame-Check Sheet (10s · 25% · 50% · 75% · end-10s)
+                    </strong>
+                    <a
+                      className="btn btn-xs"
+                      href={exportJob?.outputs?.frameCheckSheetUrl || episode.export?.frameCheckSheetUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      Open Full Size
+                    </a>
+                  </div>
+                  <img
+                    src={exportJob?.outputs?.frameCheckSheetUrl || episode.export?.frameCheckSheetUrl}
+                    alt="5-point burned-in frame check contact sheet"
+                    style={{ width: '100%', borderRadius: 6, border: '1px solid var(--border)', display: 'block' }}
+                  />
+                </div>
+              )}
             </div>
           )}
 
@@ -2382,27 +2454,56 @@ export default function V3UnifiedEditor({
             }}
           >
             <div className="row" style={{ justifyContent: 'space-between', gap: 6 }}>
-              <strong style={{ fontSize: 12, color: '#34d399' }}>
-                ✅ Full-File Acoustic Audit &amp; Auto-Fix Report
+              <strong style={{ fontSize: 12, color: (auditReport.summary.foreign_chars > 0 || auditReport.missing_ranges_gt_10s?.length > 0) ? '#fca5a5' : '#34d399' }}>
+                {(auditReport.summary.foreign_chars > 0 || auditReport.missing_ranges_gt_10s?.length > 0)
+                  ? '⚠ Full-File Acoustic Audit — Gate Warnings'
+                  : '✅ Full-File Acoustic Audit & Auto-Fix Report'}
               </strong>
-              <button className="btn btn-xs" onClick={() => setAuditReport(null)}>Hide</button>
+              <div className="row" style={{ gap: 4 }}>
+                <a className="btn btn-xs" href={`/api/episodes/${encodeURIComponent(episode.id)}/proofread-list`} download>
+                  <Download size={11} /> Proofread List (.txt)
+                </a>
+                <button className="btn btn-xs" onClick={() => setAuditReport(null)}>Hide</button>
+              </div>
             </div>
-            <div className="row" style={{ gap: 5, fontSize: 11 }}>
-              <span className="pill ok">Vocal Coverage: {auditReport.summary.vocal_coverage_pct}%</span>
+            <div className="row" style={{ gap: 5, fontSize: 11, flexWrap: 'wrap' }}>
+              <span className={`pill ${(auditReport.summary.coverage_pct ?? auditReport.summary.vocal_coverage_pct) >= 95 ? 'ok' : ''}`}>
+                Coverage: {auditReport.summary.coverage_pct ?? auditReport.summary.vocal_coverage_pct}% (Vocal {auditReport.summary.vocal_coverage_pct}%)
+              </span>
+              <span className={`pill ${(auditReport.summary.foreign_chars ?? 0) === 0 ? 'ok' : ''}`} style={(auditReport.summary.foreign_chars ?? 0) > 0 ? { borderColor: '#ef4444', color: '#fca5a5' } : undefined}>
+                Foreign: {auditReport.summary.foreign_chars ?? 0}
+              </span>
+              <span className={`pill ${(auditReport.summary.overlap_count ?? 0) === 0 ? 'ok' : ''}`}>
+                Overlaps: {auditReport.summary.overlap_count ?? 0}
+              </span>
               <span className="pill ok">
-                &gt;6s Fixed: {auditReport.summary.long_before} → {auditReport.summary.long_after}
+                &gt;6.5s Fixed: {auditReport.summary.long_before} → {auditReport.summary.long_after} (Max {auditReport.summary.max_cue_sec ?? 0}s)
               </span>
-              <span className="pill ok">Snapped: {auditReport.summary.acoustic_snapped} cues</span>
               <span className="pill">
-                Total: {auditReport.summary.segments_before} → {auditReport.summary.segments_after}
+                Gaps &gt;3s: {auditReport.summary.gaps_gt_3s_count ?? 0}
               </span>
-              <span className="pill">Sutta Pauses: {auditReport.summary.true_sutta_pauses_count}</span>
-              {auditReport.summary.foreign_script_cues_count > 0 && (
-                <span className="pill" style={{ borderColor: '#f59e0b', color: '#fde68a' }}>
-                  Foreign/Thai Script: {auditReport.summary.foreign_script_cues_count}
-                </span>
-              )}
+              <span className="pill">
+                Pali Notes: {auditReport.summary.unknown_pali_tokens_count ?? 0}
+              </span>
             </div>
+
+            {auditReport.missing_ranges_gt_10s?.length > 0 && (
+              <div style={{ fontSize: 11, color: '#fca5a5' }}>
+                <strong>❌ Coverage Gate: {auditReport.missing_ranges_gt_10s.length} Missing Vocal Range(s) &gt;10s:</strong>
+                <div className="row" style={{ gap: 4, marginTop: 4 }}>
+                  {auditReport.missing_ranges_gt_10s.map((g, i) => (
+                    <button
+                      key={`m10-${i}`}
+                      className="btn btn-xs"
+                      style={{ padding: '2px 6px', fontSize: 10.5, borderColor: '#ef4444', color: '#fca5a5' }}
+                      onClick={() => seekAndPlay(g.start, true)}
+                    >
+                      ▶ {fmtTc(g.start)}–{fmtTc(g.end)} ({g.speechSec ?? g.gapSec ?? Math.round(g.end - g.start)}s)
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {auditReport.foreign_script_cues?.length > 0 && (
               <div style={{ fontSize: 11, color: '#fde68a' }}>

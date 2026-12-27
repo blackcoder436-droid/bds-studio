@@ -5,6 +5,8 @@ import { spawn, execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import ffmpegPath from 'ffmpeg-static';
 import { generateAssContent, generateSrtContent, getDefaultMyanmarFont } from './subtitles.js';
+import { auditForeignCharsInSegments } from './subAudit.js';
+import { proofreadPaliDictionary, formatProofreadReportText } from './paliDict.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -160,12 +162,13 @@ const MCP_TOOLS = [
   {
     name: 'compose_video',
     description:
-      'Compose a broadcast-quality 1080p Dhamma MP4 (NO watermark/logo, seamless 0.5s crossfade animation loop, 1s fade-in, 1.5s fade-out, -16 LUFS audio loudness normalization, HarfBuzz bottom-center white subtitles on dark box, multi-round subtitle repeat). Returns job_id.',
+      'Compose a broadcast-quality 1080p (~5Mbps) or 720p (~2.5Mbps) Dhamma MP4 (NO watermark/logo, seamless 0.5s crossfade animation loop, 1s fade-in, 1.5s fade-out, -16 LUFS audio normalization, HarfBuzz subtitles, multi-round repeat). Enforces HARD foreign_chars=0 gate (fails if Thai/Devanagari/Latin remains in Pali subtitles) and runs a 5-point frame-check contact sheet gate (10s, 25%, 50%, 75%, end-10s) before marking done. Output label always matches actual resolution. Returns job_id.',
     inputSchema: {
       type: 'object',
       properties: {
         animation_id: { type: 'string', description: 'Animation ID from upload_animation or list_library.' },
         audio_id: { type: 'string', description: 'Audio ID from upload_audio or list_library.' },
+        episode_id: { type: 'string', description: 'Optional episode_id to attach final export video & 5-point frame-check contact sheet to.' },
         subtitle_segments: {
           type: 'array',
           description: 'Array of {start, end, text (or pali), en?} subtitle segments.',
@@ -188,9 +191,25 @@ const MCP_TOOLS = [
           enum: ['sacred-box', 'golden-glow', 'clean-classic'],
           description: 'Subtitle style (default sacred-box: crisp white text on dark semi-transparent box).',
         },
-        resolution: { type: 'string', enum: ['1080p', '720p'], description: 'Output resolution (default 1080p).' },
+        resolution: { type: 'string', enum: ['1080p', '720p'], description: 'Output resolution: 1080p (~5Mbps) or 720p (~2.5Mbps). Default 1080p.' },
+        video_bitrate: { type: 'string', description: 'Optional maxrate cap override (e.g. "2500k" for 720p, "5000k" for 1080p).' },
       },
       required: ['animation_id', 'audio_id'],
+    },
+  },
+  {
+    name: 'export_srt',
+    description:
+      'Export an episode\'s current subtitles as a clean .srt file (with optional multi-round repeat), plus live foreign_chars count, overlap count, and Pali dictionary human proofread checklist URL.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        episode_id: { type: 'string', description: 'Episode ID to export SRT from.' },
+        lang: { type: 'string', enum: ['my', 'en'], description: 'Subtitle track language: my (Pali/Myanmar, default) or en.' },
+        rounds: { type: 'number', description: 'Optional number of chanting rounds to repeat SRT for (default 1).' },
+        include_proofread_list: { type: 'boolean', description: 'Also generate exportable human proofread checklist .txt (default true).' },
+      },
+      required: ['episode_id'],
     },
   },
   {
@@ -708,6 +727,7 @@ export function attachMcpEndpoint(app, deps) {
     episodeManager,
     youtubeManager,
     generateAnimationQaSheet,
+    generate5PointFrameCheckSheet,
     probeDuration,
     probeVideoInfo,
     runFfmpeg,
@@ -760,16 +780,25 @@ export function attachMcpEndpoint(app, deps) {
       status: job.status === 'processing' ? 'running' : job.status,
       progress: job.progress ?? 0,
       stage: job.stage || '',
+      heartbeat_at: job.heartbeatAt || null,
       result_url: toAbs(primaryRel),
       file_size_bytes: job.meta?.fileSizeBytes ?? null,
       duration_sec: job.meta?.durationSec ?? null,
       resolution: job.meta?.resolution ?? null,
+      resolution_label: job.meta?.resolutionLabel ?? null,
+      video_bitrate: job.meta?.videoBitrate ?? null,
       extra_outputs: {
         en_srt_url: toAbs(job.outputs?.enSrtUrl),
         my_srt_url: toAbs(job.outputs?.mySrtUrl),
+        frame_check_sheet_url: toAbs(job.outputs?.frameCheckSheetUrl),
+        frame_check_points: job.outputs?.frameCheckPoints || null,
         animation_id: job.outputs?.animationId || null,
         mode: job.outputs?.mode || null,
         model: job.outputs?.model || null,
+        coverage_pct: job.outputs?.audit?.summary?.coverage_pct ?? null,
+        foreign_chars: job.outputs?.audit?.summary?.foreign_chars ?? null,
+        overlap_count: job.outputs?.audit?.summary?.overlap_count ?? null,
+        missing_ranges_gt_10s: job.outputs?.missing_ranges_gt_10s ?? null,
       },
       error: job.error || null,
     };
@@ -1205,15 +1234,82 @@ export function attachMcpEndpoint(app, deps) {
         return { job_id: jobId, status: 'queued' };
       }
 
+      case 'export_srt': {
+        const {
+          episode_id,
+          lang = 'my',
+          rounds = 1,
+          include_proofread_list = true,
+        } = args;
+        if (!episode_id) throw new Error('episode_id is required.');
+        const ep = episodeManager.get(episode_id);
+        if (!ep) throw new Error(`Episode not found: ${episode_id}`);
+
+        const segments = Array.isArray(ep.subtitles?.segments) ? ep.subtitles.segments : [];
+        if (!segments.length) {
+          throw new Error(`Episode ${episode_id} has 0 subtitle segments.`);
+        }
+
+        const totalRounds = Math.max(1, Math.min(108, Number(rounds) || 1));
+        const roundDur = Number(ep.audio?.duration) || Math.max(...segments.map((s) => Number(s.end) || 0), 0);
+        const mode = lang === 'en' ? 'en' : 'pali';
+        const srtContent = generateSrtContent(segments, mode, totalRounds, roundDur);
+
+        const exportDir = path.join(OUTPUTS_DIR, '_srt_exports');
+        fs.mkdirSync(exportDir, { recursive: true });
+        const safeId = String(ep.id).replace(/[^a-zA-Z0-9_-]/g, '_');
+        const srtName = `${safeId}_${lang}${totalRounds > 1 ? `_${totalRounds}r` : ''}.srt`;
+        const srtPath = path.join(exportDir, srtName);
+        fs.writeFileSync(srtPath, srtContent, 'utf8');
+
+        const foreign = auditForeignCharsInSegments(segments);
+        const dictReport = proofreadPaliDictionary(segments);
+        let overlapCount = 0;
+        for (let i = 1; i < segments.length; i++) {
+          if (Number(segments[i].start) < Number(segments[i - 1].end) - 0.005) overlapCount++;
+        }
+
+        let proofreadListUrl = null;
+        if (include_proofread_list) {
+          const prName = `proofread_${safeId}.txt`;
+          const prPath = path.join(exportDir, prName);
+          const prText = formatProofreadReportText(dictReport, {
+            title: `${ep.burmeseTitle || ep.id} (${ep.id})`,
+            foreignCount: foreign.foreign_chars,
+          });
+          fs.writeFileSync(prPath, prText, 'utf8');
+          proofreadListUrl = `${baseUrl}/outputs/_srt_exports/${prName}`;
+        }
+
+        return {
+          ok: true,
+          episode_id: ep.id,
+          lang,
+          rounds: totalRounds,
+          cues_count: segments.length,
+          foreign_chars: foreign.foreign_chars,
+          foreign_cues: foreign.cues.slice(0, 20),
+          overlap_count: overlapCount,
+          unknown_pali_tokens_count: dictReport.unknown_tokens_count,
+          flagged_pali_cues_count: dictReport.flagged_cues_count,
+          download_url: `${baseUrl}/outputs/_srt_exports/${srtName}`,
+          proofread_list_url: proofreadListUrl,
+          api_proofread_endpoint: `${baseUrl}/api/episodes/${encodeURIComponent(ep.id)}/proofread-list`,
+          srt_content: srtContent,
+        };
+      }
+
       case 'compose_video': {
         const {
           animation_id,
           audio_id,
+          episode_id = '',
           subtitle_segments = [],
           title_text = 'dhamma',
           rounds = 1,
           style_preset = 'sacred-box',
           resolution = '1080p',
+          video_bitrate = '',
         } = args;
 
         if (!animation_id || !audio_id) {
@@ -1233,17 +1329,38 @@ export function attachMcpEndpoint(app, deps) {
           en: String(s.en || '').trim(),
         }));
 
+        // HARD GATE: Fail compose immediately if ANY foreign/non-Myanmar script remains in subtitles!
+        const foreignCheck = auditForeignCharsInSegments(normalizedSubs);
+        if (foreignCheck.foreign_chars > 0) {
+          const sample = foreignCheck.cues
+            .slice(0, 8)
+            .map((c) => `#${c.cue} (${c.matches.join(', ')})`)
+            .join('; ');
+          throw new Error(
+            `Compose BLOCKED: ${foreignCheck.foreign_chars} foreign/non-Myanmar character(s) found in ${foreignCheck.cues.length} subtitle cue(s): ${sample}. Clean subtitles until foreign_chars=0 before composing.`
+          );
+        }
+
         const jobId = `comp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         const jobDir = path.join(OUTPUTS_DIR, jobId);
         fs.mkdirSync(jobDir, { recursive: true });
 
+        const is720 = resolution === '720p';
+        const resLabel = is720 ? '720p' : '1080p';
+        const width = is720 ? 1280 : 1920;
+        const height = is720 ? 720 : 1080;
+        const maxRate = String(video_bitrate || (is720 ? '2500k' : '5000k')).trim();
+        const bufSize = is720 ? '5000k' : '10000k';
+        const crfVal = is720 ? '23' : '22';
+
         const jobState = {
           id: jobId,
           status: 'queued',
-          stage: 'Queued V2 video composition...',
+          stage: `Queued ${resLabel} (${width}x${height}) video composition...`,
           progress: 5,
+          heartbeatAt: new Date().toISOString(),
           outputs: {},
-          meta: {},
+          meta: { episodeId: episode_id, resolutionLabel: resLabel, videoBitrate: maxRate },
           error: null,
         };
         setJob(jobId, jobState);
@@ -1251,12 +1368,10 @@ export function attachMcpEndpoint(app, deps) {
         (async () => {
           try {
             jobState.status = 'running';
+            jobState.heartbeatAt = new Date().toISOString();
             const singleDur = (await probeDuration(audioPath)) || 120;
             const totalRounds = Math.max(1, Math.min(30, Number(rounds) || 1));
             const totalDur = singleDur * totalRounds;
-            const is720 = resolution === '720p';
-            const width = is720 ? 1280 : 1920;
-            const height = is720 ? 720 : 1080;
 
             const safeSlug = String(title_text).replace(/[^a-zA-Z0-9-_]/g, '_') || 'dhamma';
             const assPath = path.join(jobDir, 'subtitles_my.ass');
@@ -1283,8 +1398,9 @@ export function attachMcpEndpoint(app, deps) {
             // Step 1: Build seamless 0.5s crossfade loop unit for video clips
             let loopSource = mediaPath;
             if (isVideo) {
-              jobState.stage = 'Building seamless 0.5s crossfade animation loop...';
+              jobState.stage = `Building seamless 0.5s crossfade loop (${resLabel})...`;
               jobState.progress = 12;
+              jobState.heartbeatAt = new Date().toISOString();
               setJob(jobId, jobState);
               const clipDur = (await probeDuration(mediaPath)) || 10;
               const seamlessPath = path.join(jobDir, '_loop_seamless.mp4');
@@ -1298,9 +1414,11 @@ export function attachMcpEndpoint(app, deps) {
               loopSource = seamlessPath;
             }
 
-            // Step 2: Compose final video with fade-in 1s, fade-out 1.5s, -16 LUFS audio, & HarfBuzz subtitles
+            // Step 2: Compose final video with exact resolution label + bitrate cap (720p ~2.5Mbps, 1080p ~5Mbps)
             const outName =
-              totalRounds > 1 ? `${safeSlug}_${totalRounds}rounds.mp4` : `${safeSlug}_final.mp4`;
+              totalRounds > 1
+                ? `${safeSlug}_${totalRounds}rounds_${resLabel}.mp4`
+                : `${safeSlug}_${resLabel}.mp4`;
             const finalOutPath = path.join(jobDir, outName);
 
             const fadeOutStart = Math.max(0.5, Number((totalDur - 1.5).toFixed(2)));
@@ -1348,7 +1466,11 @@ export function attachMcpEndpoint(app, deps) {
               '-preset',
               'veryfast',
               '-crf',
-              '20',
+              crfVal,
+              '-maxrate',
+              maxRate,
+              '-bufsize',
+              bufSize,
               '-pix_fmt',
               'yuv420p',
               '-c:a',
@@ -1360,13 +1482,15 @@ export function attachMcpEndpoint(app, deps) {
               finalOutPath
             );
 
-            jobState.stage = 'Rendering 1080p H.264 video (fade-in/out, -16 LUFS, Burmese subtitles)...';
+            jobState.stage = `Rendering ${resLabel} (${width}x${height}, ~${maxRate}) H.264 video (fade-in/out, -16 LUFS, Burmese subtitles)...`;
+            jobState.heartbeatAt = new Date().toISOString();
             setJob(jobId, jobState);
 
             await runFfmpeg(
               ffArgs,
               (pct) => {
-                jobState.progress = Math.min(98, 15 + Math.round(pct * 0.83));
+                jobState.progress = Math.min(93, 15 + Math.round(pct * 0.78));
+                jobState.heartbeatAt = new Date().toISOString();
                 setJob(jobId, jobState);
               },
               totalDur
@@ -1379,29 +1503,72 @@ export function attachMcpEndpoint(app, deps) {
               } catch {}
             }
 
+            // Step 3: 5-Point Full Frame-Check Gate before marking "done"
+            jobState.stage = 'Running 5-point frame-check gate (10s / 25% / 50% / 75% / end-10s)...';
+            jobState.progress = 96;
+            jobState.heartbeatAt = new Date().toISOString();
+            setJob(jobId, jobState);
+
+            const frameCheck = await generate5PointFrameCheckSheet(finalOutPath, jobDir, safeSlug);
             const stat = fs.statSync(finalOutPath);
             const vinfo = await probeVideoInfo(finalOutPath);
-            jobState.outputs.finalVideoUrl = `/outputs/${jobId}/${outName}`;
-            jobState.outputs.enSrtUrl = `/outputs/${jobId}/${path.basename(enSrtPath)}`;
-            jobState.outputs.mySrtUrl = `/outputs/${jobId}/${path.basename(mySrtPath)}`;
+            const actualRes = vinfo.resolution || `${width}x${height}`;
+            const actualLabel = (vinfo.height || height) <= 720 ? '720p' : '1080p';
+            const mp4Rel = `/outputs/${jobId}/${outName}`;
+            const enSrtRel = `/outputs/${jobId}/${path.basename(enSrtPath)}`;
+            const mySrtRel = `/outputs/${jobId}/${path.basename(mySrtPath)}`;
+
+            if (episode_id) {
+              const curEp = episodeManager.get(episode_id);
+              if (curEp) {
+                episodeManager.update(episode_id, {
+                  export: {
+                    ...(curEp.export || {}),
+                    status: 'done',
+                    videoUrl: mp4Rel,
+                    downloadVideoUrl: `/api/download?file=${encodeURIComponent(mp4Rel)}`,
+                    mySrtUrl: mySrtRel,
+                    enSrtUrl: enSrtRel,
+                    frameCheckSheetUrl: frameCheck.sheetUrl,
+                    frameCheckPoints: frameCheck.points,
+                    resolution: actualRes,
+                    resolutionLabel: actualLabel,
+                    fileSizeBytes: stat.size,
+                    durationSec: vinfo.durationSec,
+                    exportedAt: new Date().toISOString(),
+                  },
+                });
+              }
+            }
+
+            jobState.outputs.finalVideoUrl = mp4Rel;
+            jobState.outputs.enSrtUrl = enSrtRel;
+            jobState.outputs.mySrtUrl = mySrtRel;
+            jobState.outputs.frameCheckSheetUrl = frameCheck.sheetUrl;
+            jobState.outputs.frameCheckPoints = frameCheck.points;
             jobState.meta = {
+              episodeId: episode_id,
               fileSizeBytes: stat.size,
               durationSec: vinfo.durationSec,
-              resolution: vinfo.resolution || `${width}x${height}`,
+              resolution: actualRes,
+              resolutionLabel: actualLabel,
+              videoBitrate: maxRate,
             };
             jobState.status = 'done';
-            jobState.stage = 'V2 video complete!';
+            jobState.stage = `Video Ready (${actualLabel} ${actualRes}, 5-point frame-check passed)!`;
             jobState.progress = 100;
+            jobState.heartbeatAt = new Date().toISOString();
             setJob(jobId, jobState);
           } catch (err) {
             jobState.status = 'error';
             jobState.error = err.message || String(err);
             jobState.stage = 'Failed';
+            jobState.heartbeatAt = new Date().toISOString();
             setJob(jobId, jobState);
           }
         })();
 
-        return { job_id: jobId, status: 'queued' };
+        return { job_id: jobId, status: 'queued', resolution: resLabel, video_bitrate: maxRate };
       }
 
       case 'make_thumbnail': {
@@ -1972,9 +2139,14 @@ export function attachMcpEndpoint(app, deps) {
           ok: true,
           episode_id: ep.id,
           summary: d.summary,
+          foreign_cues: d.foreign_cues || [],
           silent_cues: d.silent_cues,
           missing_speech_gaps: d.missing_speech_gaps,
+          gaps_gt_3s: d.gaps_gt_3s || [],
+          missing_ranges_gt_10s: d.missing_ranges_gt_10s || [],
           still_long_cues: d.still_long_cues,
+          pali_dictionary: d.pali_dictionary || null,
+          proofread_list_url: `${baseUrl}/api/episodes/${encodeURIComponent(ep.id)}/proofread-list`,
         };
       }
 

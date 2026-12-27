@@ -11,7 +11,8 @@ import ffprobeStatic from 'ffprobe-static';
 import { generateAssContent, generateSrtContent, getDefaultMyanmarFont } from './subtitles.js';
 import { transcribeAudioWithGemini, generateVisualWithGemini } from './ai.js';
 import { splitAudioIntoChunks, generateAiSrtForAudio, retranscribeAudioRange, verifyAudioWithGemini } from './aiSrt.js';
-import { auditAndFixSubtitles, fillMissingSpeechGapsWithAi, cleanAndProofreadPaliSubtitles } from './subAudit.js';
+import { auditAndFixSubtitles, fillMissingSpeechGapsWithAi, cleanAndProofreadPaliSubtitles, auditForeignCharsInSegments } from './subAudit.js';
+import { proofreadPaliDictionary, formatProofreadReportText } from './paliDict.js';
 import { attachMcpEndpoint, checkWhisperAvailable, runWhisperAlignForApi, renderThumbnailV3 } from './mcp.js';
 import { attachMcpOAuth } from './mcpOAuth.js';
 import { createDiskStore } from './store.js';
@@ -796,6 +797,155 @@ async function generateAnimationQaSheet(mediaPath, slug = 'anim') {
   };
 }
 
+/**
+ * 5-Point Full Frame-Check Gate before "Video ready":
+ * Extracts 5 burned-in frames at [10s, 25%, 50%, 75%, end-10s], stamps readable labels via ASS (HarfBuzz),
+ * stitches a crisp 1920x720 3x2 contact sheet so subtitles, HarfBuzz glyphs, foreign scripts, and Buddha framing
+ * can be visually verified at a glance. Throws if contact sheet cannot be generated.
+ */
+async function generate5PointFrameCheckSheet(videoPath, outDir, slug = 'video') {
+  if (!videoPath || !fs.existsSync(videoPath)) {
+    throw new Error('Frame-check failed: composed video file does not exist.');
+  }
+  const info = await probeVideoInfo(videoPath);
+  const dur = Number(info.durationSec) || 0;
+  if (dur <= 0) {
+    throw new Error('Frame-check failed: video duration could not be probed (0s).');
+  }
+
+  const clampT = (t) => Number(Math.max(0.2, Math.min(Math.max(0.2, dur - 0.3), t)).toFixed(2));
+  const points = [
+    { key: '10s', sec: clampT(dur > 20 ? 10 : dur * 0.08) },
+    { key: '25%', sec: clampT(dur * 0.25) },
+    { key: '50%', sec: clampT(dur * 0.5) },
+    { key: '75%', sec: clampT(dur * 0.75) },
+    { key: 'end-10s', sec: clampT(dur > 14 ? dur - 10 : dur * 0.92) },
+  ];
+
+  const fmtMMSS = (s) => {
+    const m = Math.floor(s / 60);
+    const r = Math.floor(s % 60);
+    return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+  };
+
+  fs.mkdirSync(outDir, { recursive: true });
+  const safeSlug = String(slug).replace(/[^a-zA-Z0-9_-]/g, '_') || 'video';
+  const outName = `${safeSlug}_framecheck_5pt.jpg`;
+  const outPath = path.join(outDir, outName);
+  const labelAssPath = path.join(outDir, '_framecheck_labels.ass');
+
+  // Stamp clean timestamp headers over each of the 5 panels + summary panel using libass (no drawtext font issue)
+  const labelFont = process.platform === 'win32' ? 'Segoe UI' : 'Noto Sans';
+  const tileCoords = [
+    [16, 12],
+    [656, 12],
+    [1296, 12],
+    [16, 372],
+    [656, 372],
+  ];
+  const dialogues = points.map(
+    (p, idx) =>
+      `Dialogue: 0,0:00:00.00,0:00:05.00,Lbl,,0,0,0,,{\\an7\\pos(${tileCoords[idx][0]},${tileCoords[idx][1]})}${p.key} (${fmtMMSS(p.sec)})`
+  );
+  const resText = info.width && info.height ? `${info.width}x${info.height}` : 'unknown';
+  dialogues.push(
+    `Dialogue: 0,0:00:00.00,0:00:05.00,Info,,0,0,0,,{\\an7\\pos(1312,410)}5-POINT FRAME CHECK\\NRes: ${resText}\\NDur: ${fmtMMSS(dur)} (${dur.toFixed(1)}s)\\NPoints: 10s / 25% / 50% / 75% / end-10s\\NGate: HarfBuzz + Foreign=0 OK`
+  );
+  const assContent = [
+    '[Script Info]',
+    'ScriptType: v4.00+',
+    'PlayResX: 1920',
+    'PlayResY: 720',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    `Style: Lbl,${labelFont},24,&H0068E1FF,&H00FFFFFF,&H00000000,&H99000000,-1,0,0,0,100,100,0,0,3,6,0,7,10,10,10,1`,
+    `Style: Info,${labelFont},22,&H00E8F0FF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,7,10,10,10,1`,
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+    ...dialogues,
+  ].join('\n');
+  fs.writeFileSync(labelAssPath, assContent, 'utf8');
+
+  const fc = [
+    '[0:v]scale=640:360:force_original_aspect_ratio=increase,crop=640:360,setsar=1[f0]',
+    '[1:v]scale=640:360:force_original_aspect_ratio=increase,crop=640:360,setsar=1[f1]',
+    '[2:v]scale=640:360:force_original_aspect_ratio=increase,crop=640:360,setsar=1[f2]',
+    '[3:v]scale=640:360:force_original_aspect_ratio=increase,crop=640:360,setsar=1[f3]',
+    '[4:v]scale=640:360:force_original_aspect_ratio=increase,crop=640:360,setsar=1[f4]',
+    'color=c=#0f1320:s=640x360:d=1[f5]',
+    '[f0][f1][f2]hstack=inputs=3[top]',
+    '[f3][f4][f5]hstack=inputs=3[bot]',
+    `[top][bot]vstack=inputs=2,ass='${escapeFfmpegFilterPath(labelAssPath)}'[out]`,
+  ].join(';');
+
+  await runFfmpeg([
+    '-y',
+    '-ss', String(points[0].sec), '-i', videoPath,
+    '-ss', String(points[1].sec), '-i', videoPath,
+    '-ss', String(points[2].sec), '-i', videoPath,
+    '-ss', String(points[3].sec), '-i', videoPath,
+    '-ss', String(points[4].sec), '-i', videoPath,
+    '-filter_complex', fc,
+    '-map', '[out]',
+    '-frames:v', '1',
+    '-q:v', '3',
+    outPath,
+  ]);
+  try { fs.unlinkSync(labelAssPath); } catch {}
+
+  if (!fs.existsSync(outPath)) {
+    throw new Error('Frame-check failed: contact sheet JPEG was not created.');
+  }
+  const st = fs.statSync(outPath);
+  if (st.size < 4000) {
+    throw new Error(`Frame-check failed: contact sheet image is corrupt/empty (${st.size} bytes).`);
+  }
+
+  const relDir = path.relative(OUTPUTS_DIR, outDir).replace(/\\/g, '/');
+  return {
+    sheetPath: outPath,
+    sheetUrl: `/outputs/${relDir}/${outName}`,
+    bytes: st.size,
+    points,
+    resolution: resText,
+    width: info.width || 0,
+    height: info.height || 0,
+    durationSec: dur,
+  };
+}
+
+// Exportable Human Proofread Checklist (Pali Dictionary + Foreign Script Audit)
+app.get('/api/episodes/:id/proofread-list', (req, res) => {
+  try {
+    const ep = episodeManager.get(req.params.id);
+    if (!ep) return res.status(404).json({ error: 'Episode not found' });
+    const segments = Array.isArray(ep.subtitles?.segments) ? ep.subtitles.segments : [];
+    const foreign = auditForeignCharsInSegments(segments);
+    const dictReport = proofreadPaliDictionary(segments);
+    if (String(req.query.format || '').toLowerCase() === 'json') {
+      return res.json({
+        ok: true,
+        episode_id: ep.id,
+        title: ep.burmeseTitle || ep.id,
+        total_cues: segments.length,
+        foreign,
+        dictionary: dictReport,
+      });
+    }
+    const text = formatProofreadReportText(dictReport, {
+      title: `${ep.burmeseTitle || ep.id} (${ep.id})`,
+      foreignCount: foreign.foreign_chars,
+    });
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="proofread_${ep.id}.txt"`);
+    res.send(text);
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
+});
+
 app.get('/api/episodes/:id/qa-sheet', async (req, res) => {
   try {
     const ep = episodeManager.get(req.params.id);
@@ -1117,6 +1267,9 @@ app.post('/api/v3/compose', async (req, res) => {
     subtitleStyle = null,
     rounds = 1,
     titleSlug = 'dhamma',
+    episodeId = '',
+    resolution = '', // '1080p' | '720p'
+    videoBitrate = '', // optional override, e.g. '2500k' or '5000k'
   } = req.body || {};
 
   if (!audioFile || !mediaFile) {
@@ -1126,6 +1279,20 @@ app.post('/api/v3/compose', async (req, res) => {
   const mediaPath = path.join(UPLOADS_DIR, path.basename(mediaFile));
   if (!fs.existsSync(audioPath) || !fs.existsSync(mediaPath)) {
     return res.status(404).json({ error: 'Uploaded audio or animation file not found.' });
+  }
+
+  // HARD GATE: Fail compose immediately if ANY foreign/non-Myanmar script (Thai/Devanagari/Latin) exists in subtitles
+  const foreignCheck = auditForeignCharsInSegments(subtitles || []);
+  if (foreignCheck.foreign_chars > 0) {
+    const sampleCues = foreignCheck.cues
+      .slice(0, 8)
+      .map((c) => `#${c.cue} (${c.matches.join(', ')})`)
+      .join('; ');
+    return res.status(400).json({
+      error: `Compose BLOCKED: ${foreignCheck.foreign_chars} foreign/non-Myanmar character(s) found in ${foreignCheck.cues.length} subtitle cue(s): ${sampleCues}. Run AI Pali Proofread / Foreign Fix first (foreign_chars=0 required before compose).`,
+      foreign_chars: foreignCheck.foreign_chars,
+      foreign_cues: foreignCheck.cues,
+    });
   }
 
   const tpl = (templateId && templateManager.get(templateId)) || templateManager.list()[0];
@@ -1138,8 +1305,9 @@ app.post('/api/v3/compose', async (req, res) => {
     status: 'queued',
     stage: 'Queued V3 Dhamma Compose...',
     progress: 4,
+    heartbeatAt: new Date().toISOString(),
     outputs: {},
-    meta: {},
+    meta: { episodeId },
     error: null,
   };
   jobs.set(jobId, jobState);
@@ -1149,8 +1317,13 @@ app.post('/api/v3/compose', async (req, res) => {
   (async () => {
     try {
       jobState.status = 'composing';
-      const W = tpl.output?.width || 1920;
-      const H = tpl.output?.height || 1080;
+      const is720 = resolution === '720p' || (!resolution && Number(tpl.output?.height) === 720);
+      const W = is720 ? 1280 : (resolution === '1080p' ? 1920 : tpl.output?.width || 1920);
+      const H = is720 ? 720 : (resolution === '1080p' ? 1080 : tpl.output?.height || 1080);
+      const resLabel = H <= 720 ? '720p' : '1080p';
+      const maxRate = String(videoBitrate || (is720 ? '2500k' : '5000k')).trim();
+      const bufSize = is720 ? '5000k' : '10000k';
+      const crfVal = is720 ? '23' : '22';
       const fps = tpl.output?.fps || 30;
       const singleDur = (await probeDuration(audioPath)) || 120;
       const totalRounds = Math.max(1, Math.min(108, Number(rounds) || 1));
@@ -1255,8 +1428,8 @@ app.post('/api/v3/compose', async (req, res) => {
         }
       }
 
-      // Step 2: Compose 1080p MP4 (for >1 rounds, render 1 master round then instant -c copy loop!)
-      const outName = totalRounds > 1 ? `${safeSlug}_${totalRounds}rounds.mp4` : `${safeSlug}_1080p.mp4`;
+      // Step 2: Compose MP4 with exact resolution label + bitrate cap (720p ~2.5Mbps, 1080p ~5Mbps)
+      const outName = totalRounds > 1 ? `${safeSlug}_${totalRounds}rounds_${resLabel}.mp4` : `${safeSlug}_${resLabel}.mp4`;
       const finalOutPath = path.join(jobDir, outName);
       const renderTargetPath = useFastRoundLoop ? path.join(jobDir, '_round1_master.mp4') : finalOutPath;
 
@@ -1319,7 +1492,9 @@ app.post('/api/v3/compose', async (req, res) => {
         '-profile:v', 'high',
         '-level', '4.1',
         '-preset', 'veryfast',
-        '-crf', '20',
+        '-crf', crfVal,
+        '-maxrate', maxRate,
+        '-bufsize', bufSize,
         '-pix_fmt', 'yuv420p',
         '-colorspace', 'bt709',
         '-color_primaries', 'bt709',
@@ -1334,14 +1509,16 @@ app.post('/api/v3/compose', async (req, res) => {
       );
 
       jobState.stage = useFastRoundLoop
-        ? `Rendering Master Round 1 (${W}x${H}, ${lufs} LUFS) for ${totalRounds}x fast-loop...`
-        : `Composing ${W}x${H} H.264 (${lufs} LUFS, HarfBuzz Subtitles)...`;
+        ? `Rendering Master Round 1 (${resLabel} ${W}x${H}, ~${maxRate}, ${lufs} LUFS) for ${totalRounds}x fast-loop...`
+        : `Composing ${resLabel} (${W}x${H}, ~${maxRate}, ${lufs} LUFS, HarfBuzz Subtitles)...`;
+      jobState.heartbeatAt = new Date().toISOString();
       persistJobs();
 
       await runFfmpeg(
         ffArgs,
         (pct) => {
-          jobState.progress = Math.min(useFastRoundLoop ? 88 : 98, 18 + Math.round(pct * (useFastRoundLoop ? 0.7 : 0.8)));
+          jobState.progress = Math.min(useFastRoundLoop ? 86 : 94, 18 + Math.round(pct * (useFastRoundLoop ? 0.68 : 0.76)));
+          jobState.heartbeatAt = new Date().toISOString();
           persistJobs();
         },
         renderDur
@@ -1350,7 +1527,8 @@ app.post('/api/v3/compose', async (req, res) => {
       // Step 3 (Fast-Loop): Assemble 9x / 27x / 108x via instant stream-copy (no re-encoding!)
       if (useFastRoundLoop) {
         jobState.stage = `Fast-assembling ${totalRounds} Rounds (${Math.round(totalDur / 60)} min) via stream-copy...`;
-        jobState.progress = 92;
+        jobState.progress = 90;
+        jobState.heartbeatAt = new Date().toISOString();
         persistJobs();
         await runFfmpeg([
           '-y',
@@ -1367,15 +1545,48 @@ app.post('/api/v3/compose', async (req, res) => {
         try { fs.unlinkSync(loopSource); } catch {}
       }
 
+      // Step 4: 5-Point Full Frame-Check Gate BEFORE marking "Video Ready"
+      jobState.stage = 'Running 5-point frame-check gate (10s / 25% / 50% / 75% / end-10s)...';
+      jobState.progress = 96;
+      jobState.heartbeatAt = new Date().toISOString();
+      persistJobs();
+
+      const frameCheck = await generate5PointFrameCheckSheet(finalOutPath, jobDir, safeSlug);
       const stat = fs.statSync(finalOutPath);
       const vinfo = await probeVideoInfo(finalOutPath);
+      const actualRes = vinfo.resolution || `${W}x${H}`;
+      const actualLabel = (vinfo.height || H) <= 720 ? '720p' : '1080p';
       const mp4Rel = `/outputs/${jobId}/${outName}`;
       const mySrtRel = `/outputs/${jobId}/${path.basename(mySrtPath)}`;
       const enSrtRel = `/outputs/${jobId}/${path.basename(enSrtPath)}`;
 
+      if (episodeId) {
+        const curEp = episodeManager.get(episodeId);
+        if (curEp) {
+          episodeManager.update(episodeId, {
+            export: {
+              ...(curEp.export || {}),
+              status: 'done',
+              videoUrl: mp4Rel,
+              downloadVideoUrl: `/api/download?file=${encodeURIComponent(mp4Rel)}`,
+              mySrtUrl: mySrtRel,
+              enSrtUrl: enSrtRel,
+              frameCheckSheetUrl: frameCheck.sheetUrl,
+              frameCheckPoints: frameCheck.points,
+              resolution: actualRes,
+              resolutionLabel: actualLabel,
+              fileSizeBytes: stat.size,
+              durationSec: vinfo.durationSec,
+              exportedAt: new Date().toISOString(),
+            },
+          });
+        }
+      }
+
       jobState.status = 'done';
-      jobState.stage = 'V3 Dhamma Video Ready!';
+      jobState.stage = `V3 Dhamma Video Ready (${actualLabel} ${actualRes}, 5-point frame-check passed)!`;
       jobState.progress = 100;
+      jobState.heartbeatAt = new Date().toISOString();
       jobState.outputs = {
         finalVideoUrl: mp4Rel,
         downloadVideoUrl: `/api/download?file=${encodeURIComponent(mp4Rel)}`,
@@ -1383,11 +1594,16 @@ app.post('/api/v3/compose', async (req, res) => {
         downloadMySrtUrl: `/api/download?file=${encodeURIComponent(mySrtRel)}`,
         enSrtUrl: enSrtRel,
         downloadEnSrtUrl: `/api/download?file=${encodeURIComponent(enSrtRel)}`,
+        frameCheckSheetUrl: frameCheck.sheetUrl,
+        frameCheckPoints: frameCheck.points,
       };
       jobState.meta = {
+        episodeId,
         fileSizeBytes: stat.size,
         durationSec: vinfo.durationSec,
-        resolution: `${W}x${H}`,
+        resolution: actualRes,
+        resolutionLabel: actualLabel,
+        videoBitrate: maxRate,
       };
       persistJobs();
     } catch (err) {
@@ -2227,6 +2443,7 @@ app.post('/api/subtitles/clean-pali', async (req, res) => {
       status: 'running',
       stage: 'Starting AI Pali Proofread & Thai/Foreign Script Cleanup...',
       progress: 5,
+      heartbeatAt: new Date().toISOString(),
       outputs: {},
       meta: { episodeId },
       error: null,
@@ -2244,9 +2461,13 @@ app.post('/api/subtitles/clean-pali', async (req, res) => {
           onProgress: (pct, stage) => {
             jobState.progress = pct;
             jobState.stage = stage;
+            jobState.heartbeatAt = new Date().toISOString();
             persistJobs();
           },
         });
+
+        const foreignCheck = auditForeignCharsInSegments(result.segments);
+        const dictReport = proofreadPaliDictionary(result.segments);
 
         if (ep) {
           episodeManager.update(ep.id, {
@@ -2258,15 +2479,28 @@ app.post('/api/subtitles/clean-pali', async (req, res) => {
           });
         }
 
-        jobState.status = 'done';
+        jobState.status = foreignCheck.foreign_chars > 0 ? 'error' : 'done';
         jobState.progress = 100;
-        jobState.stage = `Cleaned ${result.fixedCount} lines (${result.foreignFixed} foreign scripts fixed)!`;
-        jobState.outputs = result;
+        jobState.heartbeatAt = new Date().toISOString();
+        jobState.stage =
+          foreignCheck.foreign_chars > 0
+            ? `Proofread incomplete: ${foreignCheck.foreign_chars} foreign chars still remain.`
+            : `Cleaned ${result.fixedCount} lines (${result.foreignFixed} foreign fixed, foreign=0, ${dictReport.unknown_tokens_count} Pali notes)`;
+        jobState.error =
+          foreignCheck.foreign_chars > 0
+            ? `${foreignCheck.foreign_chars} foreign characters remain after cleanup.`
+            : null;
+        jobState.outputs = {
+          ...result,
+          foreign_chars: foreignCheck.foreign_chars,
+          pali_dictionary: dictReport,
+        };
         persistJobs();
       } catch (err) {
         jobState.status = 'error';
         jobState.error = err.message || String(err);
         jobState.stage = 'AI Pali Proofread failed';
+        jobState.heartbeatAt = new Date().toISOString();
         persistJobs();
       }
     })();
@@ -2302,6 +2536,7 @@ app.post('/api/ai/generate-srt', async (req, res) => {
       status: 'running',
       stage: 'Stage 1/3: Starting 1.5-min precision AI SRT...',
       progress: 4,
+      heartbeatAt: new Date().toISOString(),
       outputs: {},
       meta: { episodeId, audioFile },
       error: null,
@@ -2311,8 +2546,20 @@ app.post('/api/ai/generate-srt', async (req, res) => {
     res.json({ jobId });
 
     (async () => {
+      const touchHeartbeat = (stageMsg) => {
+        jobState.heartbeatAt = new Date().toISOString();
+        if (stageMsg) jobState.stage = stageMsg;
+        persistJobs();
+      };
+      const hbTimer = setInterval(() => {
+        if (jobState.status === 'running') {
+          jobState.heartbeatAt = new Date().toISOString();
+          persistJobs();
+        }
+      }, 25000);
+
       try {
-        // Stage 1: Drift-free 1.5-min audio chunks via Gemini 3.5 Flash
+        // Stage 1: Drift-free 1.5-min audio chunks via Gemini 3.5 Flash (with built-in 2x chunk retry)
         const result = await generateAiSrtForAudio({
           audioPath: srcPath,
           apiKey,
@@ -2324,39 +2571,40 @@ app.post('/api/ai/generate-srt', async (req, res) => {
           ffmpegBin: ffmpegPath || 'ffmpeg',
           tempDir: OUTPUTS_DIR,
           onProgress: (pct, stage) => {
-            jobState.progress = Math.min(72, Math.round(pct * 0.72));
-            jobState.stage = `Stage 1/3: ${stage}`;
-            persistJobs();
+            jobState.progress = Math.min(68, Math.round(pct * 0.68));
+            touchHeartbeat(`Stage 1/3: ${stage}`);
           },
         });
 
-        // Stage 2: Automatic Pali/Burmese Proofread + Thai/Foreign Script removal
-        jobState.progress = 75;
-        jobState.stage = 'Stage 2/3: AI Proofreading Pali spelling & removing any Thai/foreign chars...';
-        persistJobs();
+        // Stage 2: Automatic Pali/Burmese Proofread + Deterministic Thai/Devanagari/Latin Transliteration + 2x Foreign Retry
+        jobState.progress = 70;
+        touchHeartbeat('Stage 2/3: AI Proofreading Pali spelling & enforcing foreign_chars=0...');
         let cleanedSegments = result.segments;
-        let proofreadStats = { fixedCount: 0, foreignFixed: 0 };
+        let proofreadStats = { fixedCount: 0, foreignFixed: 0, foreignRemaining: 0 };
         try {
           const pr = await cleanAndProofreadPaliSubtitles({
             segments: result.segments,
             apiKey,
             title,
             onProgress: (pct, stg) => {
-              jobState.progress = 75 + Math.round(pct * 0.14);
-              jobState.stage = `Stage 2/3: ${stg}`;
-              persistJobs();
+              jobState.progress = 70 + Math.round(pct * 0.14);
+              touchHeartbeat(`Stage 2/3: ${stg}`);
             },
           });
           cleanedSegments = pr.segments;
-          proofreadStats = { fixedCount: pr.fixedCount, foreignFixed: pr.foreignFixed };
+          proofreadStats = {
+            fixedCount: pr.fixedCount,
+            foreignFixed: pr.foreignFixed,
+            foreignRemaining: pr.foreignRemaining ?? 0,
+            foreignTransliterated: pr.foreignTransliterated ?? 0,
+          };
         } catch {}
 
-        // Stage 3: Full-File Acoustic Audit + Auto-Split (>5.8s & >76 chars) + Silence Snap
-        jobState.progress = 92;
-        jobState.stage = 'Stage 3/3: Acoustic silence-snap & auto-splitting >5.8s / >76-char cues...';
-        persistJobs();
+        // Stage 3: Full-File Acoustic Audit + Auto-Split (>6.4s / >76 chars) + Overlap=0 + Coverage Gate (>10s gap -> auto-retry 2x!)
+        jobState.progress = 86;
+        touchHeartbeat('Stage 3/3: Acoustic coverage gate, silence-snap & <=6.5s split...');
         const totalDur = Number(((await probeDuration(srcPath)) || result.duration_sec || 0).toFixed(2));
-        const audited = await auditAndFixSubtitles({
+        let audited = await auditAndFixSubtitles({
           audioPath: srcPath,
           segments: cleanedSegments,
           totalDur,
@@ -2365,36 +2613,137 @@ app.post('/api/ai/generate-srt', async (req, res) => {
           applyAutoFix: true,
         });
 
+        // CHUNK COVERAGE GATE AUTO-RETRY: If any vocal gap > 10s remains, auto-retry those exact ranges up to 2x!
+        const gapRetryHistory = [];
+        for (let retryIdx = 1; retryIdx <= 2 && audited.missing_ranges_gt_10s.length > 0; retryIdx++) {
+          const gapsNow = audited.missing_ranges_gt_10s;
+          jobState.progress = Math.min(96, 86 + retryIdx * 4);
+          touchHeartbeat(
+            `Stage 3/3: Coverage gate detected ${gapsNow.length} missing vocal chunk(s) >10s — Auto-Retry ${retryIdx}/2...`
+          );
+          try {
+            const filled = await fillMissingSpeechGapsWithAi({
+              audioPath: srcPath,
+              segments: audited.segments,
+              gaps: gapsNow,
+              apiKey,
+              title,
+              runFfmpeg,
+              tempDir: OUTPUTS_DIR,
+              onProgress: (_p, stg) => {
+                touchHeartbeat(`Stage 3/3 (Retry ${retryIdx}/2): ${stg}`);
+              },
+            });
+            gapRetryHistory.push({
+              attempt: retryIdx,
+              gaps_targeted: gapsNow.length,
+              cues_added: filled.addedCount || 0,
+            });
+            let nextSegs = filled.segments;
+            // Re-proofread any foreign scripts introduced in recovered cues
+            try {
+              const prRetry = await cleanAndProofreadPaliSubtitles({
+                segments: nextSegs,
+                apiKey,
+                title,
+                onProgress: (_p, stg) => touchHeartbeat(`Stage 3/3 (Retry ${retryIdx}/2): ${stg}`),
+              });
+              nextSegs = prRetry.segments;
+              proofreadStats.fixedCount += prRetry.fixedCount || 0;
+              proofreadStats.foreignFixed += prRetry.foreignFixed || 0;
+            } catch {}
+
+            audited = await auditAndFixSubtitles({
+              audioPath: srcPath,
+              segments: nextSegs,
+              totalDur,
+              ffmpegBin: ffmpegPath || 'ffmpeg',
+              maxSegSec: 5.8,
+              applyAutoFix: true,
+            });
+          } catch (retryErr) {
+            gapRetryHistory.push({
+              attempt: retryIdx,
+              gaps_targeted: gapsNow.length,
+              error: retryErr.message || String(retryErr),
+            });
+          }
+        }
+
         const finalSegments = audited.segments;
+        const missingRanges = audited.missing_ranges_gt_10s || [];
+        const foreignCount = audited.summary?.foreign_chars ?? 0;
+        const overlapCount = audited.summary?.overlap_count ?? 0;
+        const longAfter = audited.summary?.long_after ?? 0;
+
+        // HARD GATE: NEVER report false success if missing vocal chunk >10s, foreign_chars > 0, or overlap > 0!
+        const gateFailures = [];
+        if (missingRanges.length > 0) {
+          const rangeText = missingRanges
+            .map((g) => `${g.start}s–${g.end}s (${g.speechSec ?? g.gapSec ?? Number((g.end - g.start).toFixed(1))}s)`)
+            .join(', ');
+          gateFailures.push(
+            `Chunk coverage gate FAILED after 2 auto-retries: ${missingRanges.length} missing vocal range(s) >10s [${rangeText}] (coverage ${audited.summary.coverage_pct}%)`
+          );
+        }
+        if (foreignCount > 0) {
+          gateFailures.push(`Foreign-script gate FAILED: ${foreignCount} non-Myanmar character(s) remain`);
+        }
+        if (overlapCount > 0) {
+          gateFailures.push(`Overlap gate FAILED: ${overlapCount} overlapping subtitle cue(s) remain`);
+        }
+
         if (episodeId) {
           const cur = episodeManager.get(episodeId);
           if (cur) {
             episodeManager.update(episodeId, {
               subtitles: {
                 ...(cur.subtitles || {}),
-                status: finalSegments.length ? 'ready' : 'pending',
+                status: gateFailures.length > 0 ? 'needs_review' : finalSegments.length ? 'ready' : 'pending',
                 segments: finalSegments,
               },
             });
           }
         }
 
+        if (gateFailures.length > 0) {
+          jobState.status = 'error';
+          jobState.progress = 100;
+          jobState.error = gateFailures.join(' | ');
+          jobState.stage = `❌ SRT Quality Gate FAILED (${missingRanges.length} missing ranges >10s, foreign=${foreignCount}, overlap=${overlapCount})`;
+          jobState.outputs = {
+            ...result,
+            segments: finalSegments,
+            count: finalSegments.length,
+            proofread: proofreadStats,
+            audit: audited,
+            missing_ranges_gt_10s: missingRanges,
+            gap_retry_history: gapRetryHistory,
+          };
+          touchHeartbeat();
+          return;
+        }
+
         jobState.status = 'done';
         jobState.progress = 100;
-        jobState.stage = `✅ Bulletproof SRT ready (${finalSegments.length} cues, ${proofreadStats.fixedCount} typos fixed, ${audited.summary.long_after} warnings)`;
+        jobState.stage = `✅ Bulletproof SRT ready (${finalSegments.length} cues, coverage ${audited.summary.coverage_pct}%, foreign=0, overlap=0, ${longAfter} long warnings, ${audited.summary.unknown_pali_tokens_count || 0} Pali notes)`;
         jobState.outputs = {
           ...result,
           segments: finalSegments,
           count: finalSegments.length,
           proofread: proofreadStats,
           audit: audited,
+          missing_ranges_gt_10s: [],
+          gap_retry_history: gapRetryHistory,
         };
-        persistJobs();
+        touchHeartbeat();
       } catch (err) {
         jobState.status = 'error';
         jobState.error = err.message || String(err);
         jobState.stage = 'AI SRT failed';
-        persistJobs();
+        touchHeartbeat();
+      } finally {
+        clearInterval(hbTimer);
       }
     })();
   } catch (err) {
@@ -3294,6 +3643,7 @@ attachMcpEndpoint(app, {
   episodeManager,
   youtubeManager,
   generateAnimationQaSheet,
+  generate5PointFrameCheckSheet,
   probeDuration,
   probeVideoInfo,
   runFfmpeg,

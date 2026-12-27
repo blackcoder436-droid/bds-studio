@@ -2,6 +2,11 @@ import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { parseSrtOrJsonSegments } from './aiSrt.js';
+import {
+  countForeignChars,
+  transliterateForeignPaliToMyanmar,
+  proofreadPaliDictionary,
+} from './paliDict.js';
 
 /**
  * Run FFmpeg silencedetect over the entire audio file and return:
@@ -180,11 +185,23 @@ function splitMyanmarTextBalanced(rawText, partsCount) {
   return [text];
 }
 
-// Detect Thai, Devanagari, Sinhala, Lao, Khmer, or stray Latin letters inside Myanmar/Pali subtitles
-const FOREIGN_SCRIPT_RE = /[\u0E00-\u0E7F\u0900-\u097F\u0D80-\u0DFF\u0E80-\u0EFF\u1780-\u17FFa-zA-Z]/;
-
 export function hasForeignScript(text) {
-  return FOREIGN_SCRIPT_RE.test(String(text || ''));
+  return countForeignChars(text) > 0;
+}
+
+export function auditForeignCharsInSegments(segments = []) {
+  const offending = [];
+  let totalForeignChars = 0;
+  for (let i = 0; i < segments.length; i++) {
+    const s = segments[i];
+    const txt = String(s.pali ?? s.text ?? '');
+    const c = countForeignChars(txt);
+    if (c > 0) {
+      totalForeignChars += c;
+      offending.push({ index: i + 1, start: Number(s.start || 0), end: Number(s.end || 0), foreign_chars: c, text: txt });
+    }
+  }
+  return { foreign_chars: totalForeignChars, offending_cues: offending };
 }
 
 function snapTimestamp(val, candidates, maxDelta = 0.75) {
@@ -231,14 +248,27 @@ export async function auditAndFixSubtitles({
     .filter((s) => s.pali && s.end > s.start)
     .sort((a, b) => a.start - b.start);
 
-  const beforeLongCount = inputSegs.filter((s) => s.end - s.start > 6.0).length;
+  const beforeLongCount = inputSegs.filter((s) => s.end - s.start > 6.5).length;
 
   let working = inputSegs;
   let snappedCount = 0;
   let splitSourceCount = 0;
   let splitResultCount = 0;
+  let foreignTranslitCount = 0;
 
   if (applyAutoFix) {
+    // Pass 0: Deterministically transliterate any remaining Thai/Devanagari/foreign characters to Myanmar Pali
+    working = working.map((seg) => {
+      if (countForeignChars(seg.pali) > 0) {
+        const fixed = transliterateForeignPaliToMyanmar(seg.pali);
+        if (fixed && fixed !== seg.pali) {
+          foreignTranslitCount++;
+          return { ...seg, pali: fixed };
+        }
+      }
+      return seg;
+    });
+
     // Pass 1: Snap start/end to real vocal boundaries (+/-0.75s) & trim leading/trailing dead silence
     const snapped = [];
     for (const seg of working) {
@@ -264,7 +294,7 @@ export async function auditAndFixSubtitles({
       snapped.push({ ...seg, start: Number(st.toFixed(2)), end: Number(en.toFixed(2)) });
     }
 
-    // Pass 2: Auto-split every segment > maxSegSec (e.g. 5.8s) OR > 76 Myanmar chars (so NEVER 3-4 stacked lines!)
+    // Pass 2: Auto-split every segment > maxSegSec (default 6.0s, strictly <= 6.5s) OR > 76 Myanmar chars
     const splitOut = [];
     for (const seg of snapped) {
       const dur = seg.end - seg.start;
@@ -283,9 +313,9 @@ export async function auditAndFixSubtitles({
       const weights = textParts.map((tp) => countMyanmarSyllables(tp));
       const totalWeight = weights.reduce((a, b) => a + b, 0);
 
-      // Find internal silences inside [seg.start + 0.8, seg.end - 0.8] so split boundaries land on real pauses!
+      // Find internal silences inside [seg.start + 0.7, seg.end - 0.7] so split boundaries land on real pauses!
       const internalPauses = silences
-        .filter((sil) => sil.start >= seg.start + 0.8 && sil.end <= seg.end - 0.8)
+        .filter((sil) => sil.start >= seg.start + 0.7 && sil.end <= seg.end - 0.7)
         .map((sil) => Number(((sil.start + sil.end) / 2).toFixed(2)));
 
       let cursorT = seg.start;
@@ -297,17 +327,17 @@ export async function auditAndFixSubtitles({
           ? seg.end
           : Number((seg.start + (accWeight / totalWeight) * dur).toFixed(2));
 
-        // Snap split boundary to a real internal breath pause within +/-1.1s if one exists
+        // Snap split boundary to a real internal breath pause within +/-1.0s if one exists
         if (!isLast && internalPauses.length) {
-          const snappedMid = snapTimestamp(nextT, internalPauses, 1.1);
-          if (snappedMid > cursorT + 0.7 && snappedMid < seg.end - 0.6) {
+          const snappedMid = snapTimestamp(nextT, internalPauses, 1.0);
+          if (snappedMid > cursorT + 0.65 && snappedMid < seg.end - 0.55) {
             nextT = snappedMid;
           }
         }
 
-        // Guarantee <= 5.9s even if an internal pause stretched it
-        if (!isLast && nextT - cursorT > 5.85) {
-          nextT = Number((cursorT + 5.5).toFixed(2));
+        // Hard guarantee every chunk <= 6.2s so NOTHING exceeds 6.5s!
+        if (!isLast && nextT - cursorT > 6.0) {
+          nextT = Number((cursorT + 5.6).toFixed(2));
         }
         if (nextT <= cursorT + 0.25) nextT = Number(Math.min(seg.end, cursorT + 0.5).toFixed(2));
 
@@ -323,36 +353,75 @@ export async function auditAndFixSubtitles({
       }
     }
 
-    // Pass 3: Enforce strict monotonic non-overlapping order
-    splitOut.sort((a, b) => a.start - b.start);
+    // Pass 2b: Safety loop — if any tail sub-part STILL exceeds 6.4s (e.g. from a 50s cue), bisect it proportionally!
+    const hardCapped = [];
+    for (const seg of splitOut) {
+      const queue = [seg];
+      while (queue.length) {
+        const cur = queue.shift();
+        const d = cur.end - cur.start;
+        if (d <= 6.4 || cur.pali.length < 4) {
+          hardCapped.push(cur);
+          continue;
+        }
+        const halves = splitMyanmarTextBalanced(cur.pali, 2);
+        const w0 = countMyanmarSyllables(halves[0]);
+        const w1 = countMyanmarSyllables(halves[1] || halves[0]);
+        const mid = Number((cur.start + (w0 / (w0 + w1)) * d).toFixed(2));
+        queue.unshift(
+          { ...cur, id: `${cur.id}-a`, end: mid, pali: halves[0] },
+          { ...cur, id: `${cur.id}-b`, start: mid, pali: halves[1] || halves[0], en: '' }
+        );
+      }
+    }
+
+    // Pass 3: Enforce strict monotonic non-overlapping order (guarantees overlap_count === 0!)
+    hardCapped.sort((a, b) => a.start - b.start || a.end - b.end);
     const mono = [];
-    for (const s of splitOut) {
+    for (const s of hardCapped) {
+      let st = Number(s.start.toFixed(2));
+      let en = Number(s.end.toFixed(2));
       if (mono.length > 0) {
         const prev = mono[mono.length - 1];
-        if (s.start < prev.end) {
-          prev.end = Number(Math.max(prev.start + 0.2, s.start).toFixed(2));
+        if (st < prev.end) {
+          const mid = Number(((prev.end + st) / 2).toFixed(2));
+          if (mid > prev.start + 0.25 && en > mid + 0.25) {
+            prev.end = mid;
+            st = mid;
+          } else {
+            prev.end = Number(Math.max(prev.start + 0.2, st).toFixed(2));
+            st = prev.end;
+          }
         }
       }
-      if (s.end > s.start + 0.12) mono.push(s);
+      if (en > st + 0.12) mono.push({ ...s, start: st, end: en });
     }
     working = mono;
   }
 
-  // Full-File Acoustic Audit Report on resulting segments
+  // Full-File Acoustic + Strict Spec Audit Report on resulting segments
   const silentCues = [];
   const stillLongCues = [];
   const foreignScriptCues = [];
+  const gapsGt3s = [];
   const missingSpeechGaps = [];
+  const missingRangesGt10s = [];
   const trueSilentPauses = [];
+  let overlapCount = 0;
+  let totalForeignChars = 0;
+  let maxCueSec = 0;
 
   for (let i = 0; i < working.length; i++) {
     const s = working[i];
     const dur = Number((s.end - s.start).toFixed(2));
-    if (dur > 6.0) {
+    if (dur > maxCueSec) maxCueSec = dur;
+    if (dur > 6.5) {
       stillLongCues.push({ index: i + 1, start: s.start, end: s.end, duration: dur, text: s.pali });
     }
-    if (hasForeignScript(s.pali)) {
-      foreignScriptCues.push({ index: i + 1, start: s.start, end: s.end, text: s.pali });
+    const fChars = countForeignChars(s.pali);
+    if (fChars > 0) {
+      totalForeignChars += fChars;
+      foreignScriptCues.push({ index: i + 1, start: s.start, end: s.end, foreign_chars: fChars, text: s.pali });
     }
     const speechInCue = overlapSeconds(s.start, s.end, speeches);
     const speechRatio = dur > 0 ? speechInCue / dur : 0;
@@ -370,9 +439,13 @@ export async function auditAndFixSubtitles({
     if (i > 0) {
       const gStart = working[i - 1].end;
       const gEnd = s.start;
+      if (gEnd < gStart - 0.005) {
+        overlapCount++;
+      }
       const gDur = Number((gEnd - gStart).toFixed(2));
       if (gDur > 3.0) {
         const speechInGap = overlapSeconds(gStart, gEnd, speeches);
+        gapsGt3s.push({ afterIndex: i, start: gStart, end: gEnd, gapSec: gDur, speechSec: speechInGap });
         if (speechInGap >= 1.5) {
           missingSpeechGaps.push({
             afterIndex: i,
@@ -381,6 +454,9 @@ export async function auditAndFixSubtitles({
             gapSec: gDur,
             speechSec: speechInGap,
           });
+          if (gDur > 10.0 && speechInGap >= 4.0) {
+            missingRangesGt10s.push({ afterIndex: i, start: gStart, end: gEnd, gapSec: gDur, speechSec: speechInGap });
+          }
         } else {
           trueSilentPauses.push({ start: gStart, end: gEnd, gapSec: gDur });
         }
@@ -388,7 +464,7 @@ export async function auditAndFixSubtitles({
     }
   }
 
-  // Also check leading / trailing un-subtitled speech
+  // Also check leading / trailing un-subtitled speech (exclude brief intro <=15s / closing <=15s announcements unless vocal speech >15s)
   if (working.length > 0) {
     const leadSpeech = overlapSeconds(0, working[0].start, speeches);
     if (working[0].start > 3.0 && leadSpeech >= 1.5) {
@@ -399,23 +475,44 @@ export async function auditAndFixSubtitles({
         gapSec: working[0].start,
         speechSec: leadSpeech,
       });
+      if (working[0].start > 15.0 && leadSpeech >= 8.0) {
+        missingRangesGt10s.unshift({ afterIndex: 0, start: 0, end: working[0].start, gapSec: working[0].start, speechSec: leadSpeech });
+      }
     }
     const lastEnd = working[working.length - 1].end;
+    const tailGap = Number((totalDur - lastEnd).toFixed(2));
     const tailSpeech = overlapSeconds(lastEnd, totalDur, speeches);
-    if (totalDur - lastEnd > 4.0 && tailSpeech >= 2.0) {
+    if (tailGap > 4.0 && tailSpeech >= 2.0) {
       missingSpeechGaps.push({
         afterIndex: working.length,
         start: lastEnd,
         end: Number(totalDur.toFixed(2)),
-        gapSec: Number((totalDur - lastEnd).toFixed(2)),
+        gapSec: tailGap,
         speechSec: tailSpeech,
       });
+      if (tailGap > 15.0 && tailSpeech >= 8.0) {
+        missingRangesGt10s.push({
+          afterIndex: working.length,
+          start: lastEnd,
+          end: Number(totalDur.toFixed(2)),
+          gapSec: tailGap,
+          speechSec: tailSpeech,
+        });
+      }
+    }
+  } else if (totalDur > 10) {
+    const allSpeech = speeches.reduce((a, b) => a + b.duration, 0);
+    if (allSpeech >= 4.0) {
+      missingRangesGt10s.push({ afterIndex: 0, start: 0, end: Number(totalDur.toFixed(2)), gapSec: Number(totalDur.toFixed(2)), speechSec: Number(allSpeech.toFixed(2)) });
     }
   }
 
   const totalSpeechSec = speeches.reduce((a, b) => a + b.duration, 0);
   const coveredSpeechSec = working.reduce((acc, s) => acc + overlapSeconds(s.start, s.end, speeches), 0);
+  const coveredDurSec = working.reduce((acc, s) => acc + Math.max(0, s.end - s.start), 0);
   const vocalCoveragePct = totalSpeechSec > 0 ? Math.min(100, Math.round((coveredSpeechSec / totalSpeechSec) * 100)) : 100;
+  const durationCoveragePct = totalDur > 0 ? Math.min(100, Math.round((coveredDurSec / totalDur) * 100)) : 100;
+  const paliDict = proofreadPaliDictionary(working);
 
   return {
     ok: true,
@@ -426,26 +523,44 @@ export async function auditAndFixSubtitles({
       segments_after: working.length,
       long_before: beforeLongCount,
       long_after: stillLongCues.length,
+      max_cue_sec: Number(maxCueSec.toFixed(2)),
+      overlap_count: overlapCount,
       auto_split_sources: splitSourceCount,
       auto_split_created: splitResultCount,
       acoustic_snapped: snappedCount,
-      vocal_coverage_pct: vocalCoveragePct,
-      silent_cues_count: silentCues.length,
+      foreign_transliterated: foreignTranslitCount,
+      foreign_chars: totalForeignChars,
       foreign_script_cues_count: foreignScriptCues.length,
+      coverage_pct: durationCoveragePct,
+      vocal_coverage_pct: vocalCoveragePct,
+      gaps_gt_3s_count: gapsGt3s.length,
+      silent_cues_count: silentCues.length,
       missing_speech_gaps_count: missingSpeechGaps.length,
+      missing_ranges_gt_10s_count: missingRangesGt10s.length,
       true_sutta_pauses_count: trueSilentPauses.length,
+      unknown_pali_tokens_count: paliDict.unknown_tokens_count,
+      pali_flagged_cues_count: paliDict.flagged_cues_count,
     },
     silent_cues: silentCues.slice(0, 30),
     foreign_script_cues: foreignScriptCues.slice(0, 40),
+    gaps_gt_3s: gapsGt3s.slice(0, 40),
     missing_speech_gaps: missingSpeechGaps.slice(0, 30),
+    missing_ranges_gt_10s: missingRangesGt10s,
     still_long_cues: stillLongCues.slice(0, 30),
+    pali_dictionary: {
+      unknown_tokens_count: paliDict.unknown_tokens_count,
+      flagged_cues_count: paliDict.flagged_cues_count,
+      flags: paliDict.flags.slice(0, 60),
+    },
   };
 }
 
 /**
  * Batch AI Pali/Burmese Proofreader (Gemini 3.5 Flash text mode):
- * Fixes Thai/foreign characters (e.g. อัต -> အတ္တ) and Pali chanting spelling typos
- * across ALL segments in seconds while preserving exact start/end timestamps!
+ * - Fixes Thai/Devanagari/foreign characters (e.g. อัต -> အတ္တ) with 2x targeted retries + deterministic fallback
+ *   so foreign_chars ALWAYS drops to 0!
+ * - Preserves valid Pali spelling variants (does NOT blindly rewrite uncertain words)
+ * - Sends 25s heartbeat progress updates so UI/MCP NEVER sees a silent >2min stall!
  */
 export async function cleanAndProofreadPaliSubtitles({
   segments,
@@ -454,81 +569,160 @@ export async function cleanAndProofreadPaliSubtitles({
   onProgress,
 }) {
   if (!apiKey) throw new Error('Gemini API key is required for AI Pali Proofread.');
-  const list = (segments || []).map((s, i) => ({
+  const list = (segments || []).map((s) => ({
     ...s,
     pali: String(s.pali ?? s.text ?? '').trim(),
   }));
-  if (!list.length) return { segments: list, fixedCount: 0, foreignFixed: 0 };
+  if (!list.length) return { segments: list, fixedCount: 0, foreignFixed: 0, foreignRemaining: 0 };
 
-  const batchSize = 60;
+  const batchSize = 50;
   const totalBatches = Math.ceil(list.length / batchSize);
   const models = ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-flash-latest'];
   let fixedCount = 0;
   let foreignFixed = 0;
+  let currentPct = 5;
+  let currentLabel = `Proofreading ${list.length} lines...`;
+  const startedAt = Date.now();
 
-  for (let b = 0; b < totalBatches; b++) {
-    const startIdx = b * batchSize;
-    const endIdx = Math.min(list.length, startIdx + batchSize);
-    const slice = list.slice(startIdx, endIdx);
-    onProgress?.(
-      5 + Math.round((b / totalBatches) * 90),
-      `AI Proofreading Pali/Burmese spelling (lines ${startIdx + 1}–${endIdx} of ${list.length})...`
-    );
+  // Heartbeat every 25s so proofread stage NEVER stalls silently >2 min!
+  const hb = setInterval(() => {
+    const elapsed = Math.round((Date.now() - startedAt) / 1000);
+    onProgress?.(currentPct, `${currentLabel} (${elapsed}s elapsed — alive)`);
+  }, 25000);
 
-    const payload = slice.map((s, k) => ({ i: k, t: s.pali }));
-    const prompt = [
-      `Proofread these Theravada Buddhist Pali/Burmese chanting subtitles (${title || 'Paritta 11 Suttas'}).`,
-      'Strict Rules:',
-      '- Fix ANY Thai, Devanagari, Sinhala, Khmer, or stray non-Myanmar characters into proper Myanmar Unicode (e.g. "อัตတသမ္မာပဏိဓိ" -> "အတ္တသမ္မာပဏိဓိ").',
-      '- Fix obvious Pali chanting OCR/ASR typos into canonical Myanmar Pali spelling, WITHOUT adding or deleting lines and WITHOUT merging/splitting items.',
-      '- Keep the EXACT same array length and index `i` for every item.',
-      '- Return ONLY a valid JSON array [{"i": 0, "t": "..."}] with no markdown.',
-      '',
-      JSON.stringify(payload),
-    ].join('\n');
+  try {
+    // Pass 1: Batch proofread (fixes foreign script + obvious broken ASR words only; preserves valid variants)
+    for (let b = 0; b < totalBatches; b++) {
+      const startIdx = b * batchSize;
+      const endIdx = Math.min(list.length, startIdx + batchSize);
+      const slice = list.slice(startIdx, endIdx);
+      currentPct = 5 + Math.round((b / totalBatches) * 75);
+      currentLabel = `AI Proofreading lines ${startIdx + 1}–${endIdx} of ${list.length} (batch ${b + 1}/${totalBatches})`;
+      onProgress?.(currentPct, currentLabel);
 
-    let updatedMap = null;
-    for (const model of models) {
-      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.05, maxOutputTokens: 8192 },
-        }),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) continue;
-      const raw = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('\n').trim();
-      const s0 = raw.indexOf('[');
-      const s1 = raw.lastIndexOf(']');
-      if (s0 !== -1 && s1 > s0) {
-        try {
-          const arr = JSON.parse(raw.slice(s0, s1 + 1));
-          if (Array.isArray(arr) && arr.length > 0) {
-            updatedMap = new Map(arr.map((x) => [Number(x.i), String(x.t || '').trim()]));
-            break;
+      const payload = slice.map((s, k) => ({ i: k, t: s.pali }));
+      const prompt = [
+        `Proofread these Theravada Buddhist Pali/Burmese chanting subtitles (${title || 'Paritta / Dhamma'}).`,
+        'Strict Rules:',
+        '- MUST convert EVERY Thai (U+0E00-0E7F), Devanagari, Sinhala, Khmer, or stray Latin character into proper Myanmar Unicode Pali (e.g. "อัตတသမ္မာပဏိဓိ" -> "အတ္တသမ္မာပဏိဓိ"). ZERO non-Myanmar letters allowed.',
+        '- Fix ONLY high-confidence ASR/script errors. Do NOT rewrite valid Pali spelling variants when unsure.',
+        '- Keep the EXACT same array length and index `i` for every item. Never merge/split/delete.',
+        '- Return ONLY a valid JSON array [{"i": 0, "t": "..."}] with no markdown.',
+        '',
+        JSON.stringify(payload),
+      ].join('\n');
+
+      let updatedMap = null;
+      for (const model of models) {
+        const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: { temperature: 0.05, maxOutputTokens: 8192 },
+          }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) continue;
+        const raw = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('\n').trim();
+        const s0 = raw.indexOf('[');
+        const s1 = raw.lastIndexOf(']');
+        if (s0 !== -1 && s1 > s0) {
+          try {
+            const arr = JSON.parse(raw.slice(s0, s1 + 1));
+            if (Array.isArray(arr) && arr.length > 0) {
+              updatedMap = new Map(arr.map((x) => [Number(x.i), String(x.t || '').trim()]));
+              break;
+            }
+          } catch {}
+        }
+      }
+
+      if (updatedMap) {
+        for (let k = 0; k < slice.length; k++) {
+          const cleanedText = updatedMap.get(k);
+          if (cleanedText && cleanedText !== list[startIdx + k].pali) {
+            if (countForeignChars(list[startIdx + k].pali) > 0 && countForeignChars(cleanedText) === 0) {
+              foreignFixed++;
+            }
+            list[startIdx + k] = { ...list[startIdx + k], pali: cleanedText };
+            fixedCount++;
           }
-        } catch {}
+        }
       }
     }
 
-    if (updatedMap) {
-      for (let k = 0; k < slice.length; k++) {
-        const cleanedText = updatedMap.get(k);
-        if (cleanedText && cleanedText !== list[startIdx + k].pali) {
-          if (hasForeignScript(list[startIdx + k].pali) && !hasForeignScript(cleanedText)) {
-            foreignFixed++;
-          }
-          list[startIdx + k] = { ...list[startIdx + k], pali: cleanedText };
+    // Pass 2: Targeted retry (up to 2x) on ANY cue that STILL has Thai/Devanagari/Latin foreign characters!
+    for (let retry = 1; retry <= 2; retry++) {
+      const remaining = list
+        .map((s, idx) => ({ idx, text: s.pali, count: countForeignChars(s.pali) }))
+        .filter((x) => x.count > 0);
+      if (!remaining.length) break;
+
+      currentPct = 82 + retry * 6;
+      currentLabel = `Targeted foreign-script fix retry ${retry}/2 (${remaining.length} cues)...`;
+      onProgress?.(currentPct, currentLabel);
+
+      const prompt = [
+        'These Myanmar/Pali Buddhist chanting lines STILL contain illegal Thai, Devanagari, or Latin characters.',
+        'Convert EVERY non-Myanmar character into accurate Myanmar Unicode Pali script (U+1000-U+109F ONLY).',
+        'Return ONLY a valid JSON array [{"idx": 102, "t": "..."}] with ZERO Thai/Latin/Devanagari characters:',
+        JSON.stringify(remaining.map((r) => ({ idx: r.idx, t: r.text }))),
+      ].join('\n');
+
+      for (const model of models) {
+        const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: { temperature: 0.05, maxOutputTokens: 4096 },
+          }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) continue;
+        const raw = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('\n').trim();
+        const s0 = raw.indexOf('[');
+        const s1 = raw.lastIndexOf(']');
+        if (s0 !== -1 && s1 > s0) {
+          try {
+            const arr = JSON.parse(raw.slice(s0, s1 + 1));
+            for (const item of arr) {
+              const i = Number(item.idx);
+              const t = String(item.t || '').trim();
+              if (Number.isInteger(i) && list[i] && t && countForeignChars(t) < countForeignChars(list[i].pali)) {
+                if (countForeignChars(t) === 0) foreignFixed++;
+                list[i] = { ...list[i], pali: t };
+                fixedCount++;
+              }
+            }
+            break;
+          } catch {}
+        }
+      }
+    }
+
+    // Pass 3: Deterministic Pali transliteration fallback so foreign_chars is GUARANTEED 0!
+    for (let i = 0; i < list.length; i++) {
+      if (countForeignChars(list[i].pali) > 0) {
+        const translit = transliterateForeignPaliToMyanmar(list[i].pali);
+        if (translit && translit !== list[i].pali) {
+          if (countForeignChars(translit) === 0) foreignFixed++;
+          list[i] = { ...list[i], pali: translit };
           fixedCount++;
         }
       }
     }
-  }
 
-  onProgress?.(100, `AI Pali Proofread complete (${fixedCount} lines fixed, ${foreignFixed} foreign scripts removed)`);
-  return { segments: list, fixedCount, foreignFixed };
+    const foreignRemaining = list.reduce((acc, s) => acc + countForeignChars(s.pali), 0);
+    onProgress?.(
+      100,
+      `AI Pali Proofread complete (${fixedCount} lines fixed, ${foreignFixed} foreign cues fixed, ${foreignRemaining} foreign chars remaining)`
+    );
+    return { segments: list, fixedCount, foreignFixed, foreignRemaining };
+  } finally {
+    clearInterval(hb);
+  }
 }
 
 /**

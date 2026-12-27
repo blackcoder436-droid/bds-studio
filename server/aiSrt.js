@@ -326,40 +326,82 @@ export async function generateAiSrtForAudio({
 
     const allSegments = [];
     let modelUsed = '';
+    const failedChunks = [];
+    const startedAt = Date.now();
+    let curPct = 10;
+    let curStage = 'Starting AI SRT chunks...';
+    const hb = setInterval(() => {
+      const elapsed = Math.round((Date.now() - startedAt) / 1000);
+      onProgress?.(curPct, `${curStage} (${elapsed}s elapsed — alive)`);
+    }, 25000);
 
-    for (let i = 0; i < chunks.length; i++) {
-      const ch = chunks[i];
-      const basePct = 10 + Math.round((i / chunks.length) * 84);
-      onProgress?.(
-        basePct,
-        `AI Transcribing ${ch.label} (${chunks.length > 1 ? `${i + 1}/${chunks.length}` : 'Full'})...`
-      );
+    try {
+      for (let i = 0; i < chunks.length; i++) {
+        const ch = chunks[i];
+        curPct = 10 + Math.round((i / chunks.length) * 84);
+        curStage = `AI Transcribing ${ch.label} (${chunks.length > 1 ? `${i + 1}/${chunks.length}` : 'Full'})...`;
+        onProgress?.(curPct, curStage);
 
-      const audioBase64 = fs.readFileSync(ch.filePath).toString('base64');
-      const refHint =
-        referenceText && chunks.length === 1
-          ? `\n\nReference Sutta text (use exact spelling from this text where it matches what is chanted):\n${referenceText.slice(0, 6000)}`
-          : title
-            ? `\n\nContext: This is Myanmar/Pali Buddhist chanting (${title}).`
-            : '';
+        const audioBase64 = fs.readFileSync(ch.filePath).toString('base64');
+        const refHint =
+          referenceText && chunks.length === 1
+            ? `\n\nReference Sutta text (use exact spelling from this text where it matches what is chanted):\n${referenceText.slice(0, 6000)}`
+            : title
+              ? `\n\nContext: This is Myanmar/Pali Buddhist chanting (${title}).`
+              : '';
 
-      const prompt = [
-        'Listen carefully to this short Myanmar/Pali Buddhist chanting clip and generate EVERY spoken/chanted line with EXACT acoustic timestamps.',
-        'Strict Rules:',
-        '- Transcribe EVERY SINGLE line chanted from 0.0s to ' + ch.durationSec.toFixed(1) + 's. Do NOT skip or summarize any lines.',
-        '- STRICTLY Myanmar Unicode script ONLY (U+1000–U+109F). NEVER output Thai (e.g. อัต), Sinhala, Devanagari, Khmer, or Latin characters!',
-        '- Use accurate canonical Theravada Pali/Burmese spelling (e.g. အတ္တသမ္မာပဏိဓိ, နမော တဿ, သမ္မာသမ္ဗုဒ္ဓဿ).',
-        '- Keep EVERY cue short: 1.5s to 5.5s, strictly <= 42 Myanmar characters per cue (1-2 short lines MAX, NEVER combine multiple verses into one cue).',
-        '- Timestamps MUST be exact seconds relative to THIS clip start (0.0 to ' + ch.durationSec.toFixed(1) + ').',
-        '- Return ONLY a valid JSON array with no markdown:',
-        '[{"start": 1.2, "end": 4.4, "text": "နမော တဿ ဘဂဝတော အရဟတော သမ္မာသမ္ဗုဒ္ဓဿ"}]',
-        refHint,
-      ].join('\n');
+        const prompt = [
+          'Listen carefully to this short Myanmar/Pali Buddhist chanting clip and generate EVERY spoken/chanted line with EXACT acoustic timestamps.',
+          'Strict Rules:',
+          '- Transcribe EVERY SINGLE line chanted from 0.0s to ' + ch.durationSec.toFixed(1) + 's. Do NOT skip or summarize any lines.',
+          '- STRICTLY Myanmar Unicode script ONLY (U+1000–U+109F). NEVER output Thai (e.g. อัต), Sinhala, Devanagari, Khmer, or Latin characters!',
+          '- Use accurate canonical Theravada Pali/Burmese spelling (e.g. အတ္တသမ္မာပဏိဓိ, နမော တဿ, သမ္မာသမ္ဗုဒ္ဓဿ).',
+          '- Keep EVERY cue short: 1.5s to 5.5s, strictly <= 42 Myanmar characters per cue (1-2 short lines MAX, NEVER combine multiple verses into one cue).',
+          '- Timestamps MUST be exact seconds relative to THIS clip start (0.0 to ' + ch.durationSec.toFixed(1) + ').',
+          '- Return ONLY a valid JSON array with no markdown:',
+          '[{"start": 1.2, "end": 4.4, "text": "နမော တဿ ဘဂဝတော အရဟတော သမ္မာသမ္ဗုဒ္ဓဿ"}]',
+          refHint,
+        ].join('\n');
 
-      const res = await callGeminiAudioSrt({ apiKey, audioBase64, prompt });
-      modelUsed = res.model;
-      const segs = parseSrtOrJsonSegments(res.text, ch.startSec, ch.durationSec);
-      allSegments.push(...segs);
+        // Up to 2 automatic retries per chunk if chunk returns 0 cues or leaves >12s un-subtitled gap inside the chunk!
+        let bestChunkSegs = [];
+        for (let attempt = 0; attempt <= 2; attempt++) {
+          if (attempt > 0) {
+            curStage = `Retrying missing chunk ${ch.label} (retry ${attempt}/2)...`;
+            onProgress?.(curPct, curStage);
+            await new Promise((r) => setTimeout(r, 1500));
+          }
+          try {
+            const rotatedModels =
+              attempt === 0
+                ? ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-flash-latest']
+                : attempt === 1
+                  ? ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-flash-latest']
+                  : ['gemini-flash-latest', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
+            const res = await callGeminiAudioSrt({ apiKey, audioBase64, prompt, models: rotatedModels });
+            modelUsed = res.model;
+            const segs = parseSrtOrJsonSegments(res.text, ch.startSec, ch.durationSec);
+            if (segs.length > bestChunkSegs.length) bestChunkSegs = segs;
+
+            // Check chunk internal coverage: span must not leave >14s silent hole if chunk >= 25s
+            const coveredSpan = segs.reduce((acc, s) => acc + Math.max(0, s.end - s.start), 0);
+            const hasInternalGapGt12 = segs.some((s, idx) => idx > 0 && s.start - segs[idx - 1].end > 12.0);
+            const looksComplete =
+              segs.length > 0 &&
+              !hasInternalGapGt12 &&
+              (ch.durationSec < 25 || coveredSpan >= ch.durationSec * 0.45);
+            if (looksComplete) break;
+          } catch (chunkErr) {
+            if (attempt === 2) {
+              failedChunks.push({ label: ch.label, start: ch.startSec, end: ch.endSec, error: chunkErr.message });
+            }
+          }
+        }
+
+        allSegments.push(...bestChunkSegs);
+      }
+    } finally {
+      clearInterval(hb);
     }
 
     // Sort by start time, snap to real acoustic pauses (+/-0.85s), and ensure non-overlapping cues
