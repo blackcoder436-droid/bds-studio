@@ -22,6 +22,7 @@ import { createEpisodeManager } from './episodes.js';
 import { createYouTubeManager } from './youtube.js';
 import { createGoogleDriveManager } from './gdrive.js';
 import { createRevisionWebhookManager } from './webhooks.js';
+import { buildAudioMasterFilterComplex } from './audioMaster.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -600,7 +601,7 @@ function cleanupOldOutputs({ tempMaxHours = 24, exportMaxDays = 7 } = {}) {
   }
 
   // 1. Clean temp preview/frame/QA/chunk folders > tempMaxHours
-  for (const sub of ['_sub_preview', '_thumb_frames', '_qa_sheets', '_audio_chunks']) {
+  for (const sub of ['_sub_preview', '_thumb_frames', '_qa_sheets', '_audio_chunks', '_audio_preview']) {
     const dir = path.join(OUTPUTS_DIR, sub);
     if (!fs.existsSync(dir)) continue;
     for (const name of fs.readdirSync(dir)) {
@@ -2311,6 +2312,195 @@ app.post('/api/audio/trim', async (req, res) => {
       driveBackup,
       episode,
     });
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
+});
+
+// 15-Second Instant Audio Mastering Preview (Noise Cleanup + Warm EQ + Temple Reverb + Ambience + Pitch/Speed)
+app.post('/api/audio/master-preview', async (req, res) => {
+  try {
+    const audioFile = path.basename(String(req.body?.audioFile || ''));
+    const startSec = Math.max(0, Number(req.body?.startSec) || 0);
+    const previewDur = Math.max(5, Math.min(25, Number(req.body?.durationSec) || 15));
+    if (!audioFile) return res.status(400).json({ error: 'audioFile is required' });
+    const srcPath = path.join(UPLOADS_DIR, audioFile);
+    if (!fs.existsSync(srcPath)) return res.status(404).json({ error: 'Source MP3 not found' });
+
+    const { filterComplex, mapLabel, normalizedOptions } = buildAudioMasterFilterComplex(req.body || {});
+    const previewDir = path.join(OUTPUTS_DIR, '_audio_preview');
+    fs.mkdirSync(previewDir, { recursive: true });
+    const outName = `preview_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.mp3`;
+    const outPath = path.join(previewDir, outName);
+
+    await runFfmpeg([
+      '-y',
+      '-ss', String(startSec),
+      '-t', String(previewDur),
+      '-i', srcPath,
+      '-vn',
+      '-filter_complex', filterComplex,
+      '-map', mapLabel,
+      '-c:a', 'libmp3lame',
+      '-b:a', '192k',
+      '-ar', '44100',
+      '-ac', '2',
+      outPath,
+    ]);
+
+    res.json({
+      ok: true,
+      previewUrl: `/outputs/_audio_preview/${outName}`,
+      options: normalizedOptions,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
+});
+
+// Full-Length Non-Destructive Audio Mastering Job (Saves new mastered MP3 to Library & attaches to Episode)
+app.post('/api/audio/master', async (req, res) => {
+  try {
+    const audioFile = path.basename(String(req.body?.audioFile || ''));
+    const episodeId = String(req.body?.episodeId || '').trim();
+    const customName = String(req.body?.name || '').trim();
+    const backupToDrive = req.body?.backupToDrive !== false;
+
+    if (!audioFile) return res.status(400).json({ error: 'audioFile is required' });
+    const srcPath = path.join(UPLOADS_DIR, audioFile);
+    if (!fs.existsSync(srcPath)) return res.status(404).json({ error: 'Source MP3 not found' });
+
+    const { filterComplex, mapLabel, normalizedOptions } = buildAudioMasterFilterComplex(req.body || {});
+    const srcDur = (await probeDuration(srcPath)) || 60;
+    const expectedDur = srcDur / normalizedOptions.speed;
+    const origin = `${req.protocol}://${req.get('host')}`;
+
+    const jobId = `master-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const jobState = {
+      id: jobId,
+      status: 'running',
+      stage: 'Applying Noise Cleanup, Warm EQ, Reverb & Ambience...',
+      progress: 8,
+      heartbeatAt: new Date().toISOString(),
+      outputs: {},
+      meta: { episodeId, audioFile, options: normalizedOptions },
+      error: null,
+    };
+    jobs.set(jobId, jobState);
+    persistJobs();
+    res.json({ jobId });
+
+    (async () => {
+      try {
+        const filename = `audio-master-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.mp3`;
+        const outPath = path.join(UPLOADS_DIR, filename);
+
+        await runFfmpeg(
+          [
+            '-y',
+            '-i', srcPath,
+            '-vn',
+            '-filter_complex', filterComplex,
+            '-map', mapLabel,
+            '-c:a', 'libmp3lame',
+            '-b:a', '192k',
+            '-ar', '44100',
+            '-ac', '2',
+            outPath,
+          ],
+          (pct) => {
+            jobState.progress = Math.min(92, 10 + Math.round(pct * 0.82));
+            jobState.heartbeatAt = new Date().toISOString();
+            persistJobs();
+          },
+          expectedDur
+        );
+
+        const realDur = Number(((await probeDuration(outPath)) || expectedDur).toFixed(2));
+        const srcOrig = libraryMeta[audioFile]?.originalName || audioFile;
+        const baseClean = srcOrig.replace(/\.mp3$/i, '').replace(/\s*\(Mastered\)$/i, '').trim();
+        const displayName = customName
+          ? (/\.mp3$/i.test(customName) ? customName : `${customName}.mp3`)
+          : `${baseClean} (Mastered).mp3`;
+
+        libraryMeta[filename] = {
+          originalName: displayName,
+          masteredFrom: audioFile,
+          masterOptions: normalizedOptions,
+          mediaType: 'audio',
+          uploadedAt: Date.now(),
+        };
+        persistLibrary();
+
+        // Attach to Episode & auto-scale existing subtitle timestamps if speed changed
+        let episode = null;
+        if (episodeId) {
+          const curEp = episodeManager.get(episodeId);
+          if (curEp) {
+            const patch = {
+              audio: {
+                ...(curEp.audio || {}),
+                status: 'ready',
+                file: filename,
+                url: `/uploads/${filename}`,
+                duration: realDur,
+                masteredFrom: curEp.audio?.masteredFrom || audioFile,
+                masterOptions: normalizedOptions,
+              },
+            };
+            const existingSubs = Array.isArray(curEp.subtitles?.segments) ? curEp.subtitles.segments : [];
+            if (existingSubs.length > 0 && Math.abs(normalizedOptions.speed - 1.0) > 0.002) {
+              const spd = normalizedOptions.speed;
+              patch.subtitles = {
+                ...(curEp.subtitles || {}),
+                segments: existingSubs.map((s) => ({
+                  ...s,
+                  start: Number((Number(s.start || 0) / spd).toFixed(2)),
+                  end: Number((Number(s.end || 0) / spd).toFixed(2)),
+                })),
+              };
+            }
+            episode = episodeManager.update(episodeId, patch);
+          }
+        }
+
+        let driveBackup = null;
+        if (backupToDrive && youtubeManager.getStatus(origin).driveConnected) {
+          jobState.stage = 'Backing up Mastered MP3 to 5TB Google Drive...';
+          jobState.progress = 95;
+          persistJobs();
+          try {
+            driveBackup = await gdriveManager.archiveAudioToLibrary({
+              filePath: outPath,
+              displayName,
+              fallbackOrigin: origin,
+            });
+          } catch {}
+        }
+
+        jobState.status = 'done';
+        jobState.progress = 100;
+        jobState.stage = `✅ Mastered MP3 Ready (${displayName})!`;
+        jobState.heartbeatAt = new Date().toISOString();
+        jobState.outputs = {
+          audio_id: filename,
+          filename,
+          url: `/uploads/${filename}`,
+          name: displayName,
+          duration: realDur,
+          options: normalizedOptions,
+          driveBackup,
+          episode,
+        };
+        persistJobs();
+      } catch (err) {
+        jobState.status = 'error';
+        jobState.error = err.message || String(err);
+        jobState.stage = 'Audio mastering failed';
+        jobState.heartbeatAt = new Date().toISOString();
+        persistJobs();
+      }
+    })();
   } catch (err) {
     res.status(500).json({ error: err.message || String(err) });
   }

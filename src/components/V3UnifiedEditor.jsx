@@ -129,6 +129,23 @@ export default function V3UnifiedEditor({
   const [trimOpen, setTrimOpen] = useState(false);
   const [trimStartSec, setTrimStartSec] = useState(0);
   const [trimEndSec, setTrimEndSec] = useState(Math.round(episode?.audio?.duration || 120));
+
+  // Studio Audio Mastering + Ambience Mixer + Voice Pitch/Speed state
+  const [masterOpen, setMasterOpen] = useState(false);
+  const [masterOpts, setMasterOpts] = useState({
+    noiseReduction: 'light',
+    warmEq: true,
+    reverb: 'light',
+    ambience: 'none',
+    ambienceDb: -24,
+    pitchSemitones: 0,
+    speed: 1.0,
+  });
+  const [masterPreviewBusy, setMasterPreviewBusy] = useState(false);
+  const [masterPreviewUrl, setMasterPreviewUrl] = useState('');
+  const [masterBusy, setMasterBusy] = useState(false);
+  const [masterJob, setMasterJob] = useState(null);
+  const [masterErr, setMasterErr] = useState('');
   const [trimName, setTrimName] = useState('');
   const [trimBusy, setTrimBusy] = useState(false);
   const [trimMsg, setTrimMsg] = useState('');
@@ -1038,6 +1055,84 @@ export default function V3UnifiedEditor({
     }
   };
 
+  const applyMasterPreset = (presetKey) => {
+    const presets = {
+      dhamma_clean: { noiseReduction: 'light', warmEq: true, reverb: 'light', ambience: 'none', ambienceDb: -24, pitchSemitones: 0, speed: 1.0 },
+      temple_rain: { noiseReduction: 'light', warmEq: true, reverb: 'temple', ambience: 'soft_rain', ambienceDb: -24, pitchSemitones: 0, speed: 1.0 },
+      deep_monastic: { noiseReduction: 'light', warmEq: true, reverb: 'light', ambience: 'singing_bowl', ambienceDb: -26, pitchSemitones: -1.5, speed: 0.97 },
+      bright_clear: { noiseReduction: 'strong', warmEq: true, reverb: 'off', ambience: 'none', ambienceDb: -24, pitchSemitones: 1.5, speed: 1.0 },
+    };
+    if (presets[presetKey]) setMasterOpts(presets[presetKey]);
+  };
+
+  const handleMasterPreview = async () => {
+    if (!audio.file) return;
+    setMasterPreviewBusy(true);
+    setMasterErr('');
+    try {
+      const resp = await fetch('/api/audio/master-preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioFile: audio.file,
+          startSec: Number(currentTime.toFixed(1)),
+          durationSec: 15,
+          ...masterOpts,
+        }),
+      });
+      const d = await resp.json();
+      if (!resp.ok) throw new Error(d.error || 'Preview failed');
+      setMasterPreviewUrl(`${d.previewUrl}?t=${Date.now()}`);
+    } catch (e) {
+      setMasterErr(e.message || String(e));
+    } finally {
+      setMasterPreviewBusy(false);
+    }
+  };
+
+  const handleApplyMaster = async () => {
+    if (!audio.file) return;
+    setMasterBusy(true);
+    setMasterErr('');
+    setMasterJob({ status: 'running', stage: 'Starting Audio Mastering...', progress: 8 });
+    try {
+      const resp = await fetch('/api/audio/master', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioFile: audio.file,
+          episodeId: episode.id,
+          ...masterOpts,
+        }),
+      });
+      const d = await resp.json();
+      if (!resp.ok) throw new Error(d.error || 'Audio mastering failed');
+      const poll = setInterval(async () => {
+        try {
+          const jr = await fetch(`/api/jobs/${d.jobId}`);
+          const jd = await jr.json();
+          setMasterJob(jd);
+          if (jd.status === 'done') {
+            clearInterval(poll);
+            setMasterBusy(false);
+            if (onRefresh) onRefresh();
+          } else if (jd.status === 'error') {
+            clearInterval(poll);
+            setMasterBusy(false);
+            setMasterErr(jd.error || 'Audio mastering failed');
+          }
+        } catch (err) {
+          clearInterval(poll);
+          setMasterBusy(false);
+          setMasterErr(err.message || String(err));
+        }
+      }, 1200);
+    } catch (e) {
+      setMasterErr(e.message || String(e));
+      setMasterBusy(false);
+    }
+  };
+
   const verifyBurnInFrame = async () => {
     setBurnBusy(true);
     try {
@@ -1571,6 +1666,15 @@ export default function V3UnifiedEditor({
                 Trim
               </button>
               <button
+                className={`btn btn-xs ${masterOpen ? 'btn-primary' : ''}`}
+                disabled={!audio.file}
+                onClick={() => setMasterOpen((v) => !v)}
+                title="Audio Mastering: Noise Cleanup, Warm Temple EQ, Reverb, Ambience & Voice Tone"
+                style={!masterOpen ? { borderColor: '#22d3ee', color: '#67e8f9' } : undefined}
+              >
+                <Wand2 size={11} /> Master
+              </button>
+              <button
                 className="btn btn-xs"
                 disabled={!audio.file || verifyingAudio}
                 onClick={handleVerifyAudio}
@@ -1579,6 +1683,218 @@ export default function V3UnifiedEditor({
                 {verifyingAudio ? 'Listening...' : 'Verify MP3'}
               </button>
             </div>
+
+            {masterOpen && audio.file && (
+              <div
+                style={{
+                  marginTop: 8,
+                  padding: 10,
+                  background: 'var(--panel-2)',
+                  borderRadius: 7,
+                  border: '1px solid rgba(34, 211, 238, 0.45)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                }}
+              >
+                <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                  <strong style={{ fontSize: 12, color: '#22d3ee' }}>
+                    Studio Audio Mastering &amp; Voice Tone (Non-Destructive)
+                  </strong>
+                  <span style={{ fontSize: 10.5, color: 'var(--muted)' }}>
+                    မူရင်း MP3 မပျက်ဘဲ ဖိုင်အသစ်သိမ်းပေးပါမယ်
+                  </span>
+                </div>
+
+                {/* 1-Click Presets */}
+                <div className="row" style={{ gap: 5, flexWrap: 'wrap' }}>
+                  <button className="btn btn-xs" onClick={() => applyMasterPreset('dhamma_clean')}>
+                    Clean Dhamma
+                  </button>
+                  <button className="btn btn-xs" onClick={() => applyMasterPreset('temple_rain')}>
+                    Temple + Soft Rain
+                  </button>
+                  <button className="btn btn-xs" onClick={() => applyMasterPreset('deep_monastic')}>
+                    Deep Voice + Bowl
+                  </button>
+                  <button className="btn btn-xs" onClick={() => applyMasterPreset('bright_clear')}>
+                    Bright Clear
+                  </button>
+                </div>
+
+                {/* Noise Cleanup + Temple Reverb + Warm EQ */}
+                <div className="v3-three-col">
+                  <div>
+                    <label className="label">Noise Cleanup</label>
+                    <select
+                      className="select"
+                      style={{ padding: '4px 6px', fontSize: 11.5 }}
+                      value={masterOpts.noiseReduction}
+                      onChange={(e) => setMasterOpts((o) => ({ ...o, noiseReduction: e.target.value }))}
+                    >
+                      <option value="off">Off</option>
+                      <option value="light">Light (Clean Hiss)</option>
+                      <option value="strong">Strong (Old Tape)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="label">Temple Reverb</label>
+                    <select
+                      className="select"
+                      style={{ padding: '4px 6px', fontSize: 11.5 }}
+                      value={masterOpts.reverb}
+                      onChange={(e) => setMasterOpts((o) => ({ ...o, reverb: e.target.value }))}
+                    >
+                      <option value="off">Off</option>
+                      <option value="light">Light Space</option>
+                      <option value="temple">Sacred Temple</option>
+                      <option value="hall">Grand Hall</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="label">Warm Temple EQ</label>
+                    <label className="row" style={{ fontSize: 11.5, cursor: 'pointer', paddingTop: 5 }}>
+                      <input
+                        type="checkbox"
+                        checked={masterOpts.warmEq}
+                        onChange={(e) => setMasterOpts((o) => ({ ...o, warmEq: e.target.checked }))}
+                      />
+                      Warm + Clarity
+                    </label>
+                  </div>
+                </div>
+
+                {/* Soft Natural Ambience Mixer */}
+                <div className="v3-two-col">
+                  <div>
+                    <label className="label">Soft Ambience Mixer (Copyright-Free)</label>
+                    <select
+                      className="select"
+                      style={{ padding: '4px 6px', fontSize: 11.5 }}
+                      value={masterOpts.ambience}
+                      onChange={(e) => setMasterOpts((o) => ({ ...o, ambience: e.target.value }))}
+                    >
+                      <option value="none">None (Voice Only)</option>
+                      <option value="soft_rain">Soft Rain (မိုးသံမှိန်မှိန်)</option>
+                      <option value="temple_breeze">Temple Breeze (လေပြည်ညင်း)</option>
+                      <option value="singing_bowl">Singing Bowl Drone (ကြေးစည်)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="label">Ambience Level ({masterOpts.ambienceDb} dB)</label>
+                    <input
+                      type="range"
+                      min={-34}
+                      max={-14}
+                      step={1}
+                      disabled={masterOpts.ambience === 'none'}
+                      value={masterOpts.ambienceDb}
+                      onChange={(e) => setMasterOpts((o) => ({ ...o, ambienceDb: Number(e.target.value) }))}
+                      style={{ width: '100%', accentColor: '#22d3ee' }}
+                    />
+                  </div>
+                </div>
+
+                {/* Voice Tone (Pitch Semitones) & Speed */}
+                <div className="v3-two-col">
+                  <div>
+                    <div className="row" style={{ justifyContent: 'space-between' }}>
+                      <label className="label">
+                        Voice Pitch ({masterOpts.pitchSemitones > 0 ? `+${masterOpts.pitchSemitones}` : masterOpts.pitchSemitones} st)
+                      </label>
+                      {masterOpts.pitchSemitones !== 0 && (
+                        <button
+                          className="btn btn-xs"
+                          style={{ padding: '0 4px', fontSize: 10 }}
+                          onClick={() => setMasterOpts((o) => ({ ...o, pitchSemitones: 0 }))}
+                        >
+                          Reset
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="range"
+                      min={-4}
+                      max={4}
+                      step={0.5}
+                      value={masterOpts.pitchSemitones}
+                      onChange={(e) => setMasterOpts((o) => ({ ...o, pitchSemitones: parseFloat(e.target.value) }))}
+                      style={{ width: '100%', accentColor: '#f5c26b' }}
+                    />
+                    <div style={{ fontSize: 10, color: 'var(--dim)' }}>
+                      − Deeper/Calm Voice · 0 Original · + Brighter/Lighter
+                    </div>
+                  </div>
+                  <div>
+                    <div className="row" style={{ justifyContent: 'space-between' }}>
+                      <label className="label">Tempo / Speed ({masterOpts.speed.toFixed(2)}x)</label>
+                      {masterOpts.speed !== 1.0 && (
+                        <button
+                          className="btn btn-xs"
+                          style={{ padding: '0 4px', fontSize: 10 }}
+                          onClick={() => setMasterOpts((o) => ({ ...o, speed: 1.0 }))}
+                        >
+                          Reset
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="range"
+                      min={0.9}
+                      max={1.1}
+                      step={0.01}
+                      value={masterOpts.speed}
+                      onChange={(e) => setMasterOpts((o) => ({ ...o, speed: parseFloat(e.target.value) }))}
+                      style={{ width: '100%', accentColor: '#f5c26b' }}
+                    />
+                    <div style={{ fontSize: 10, color: 'var(--dim)' }}>
+                      {masterOpts.speed !== 1.0 && subs.length > 0
+                        ? 'ရှိပြီးသား Subtitle timestamps တွေကို အလိုအလျောက် ချိန်ပေးမယ်'
+                        : '0.95x Calm Slow · 1.00x Original · 1.05x Slightly Faster'}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Preview 15s + Apply Full Mastering */}
+                <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    className="btn btn-xs"
+                    disabled={masterPreviewBusy || masterBusy}
+                    onClick={handleMasterPreview}
+                  >
+                    <Play size={11} /> {masterPreviewBusy ? 'Rendering 15s...' : `Preview 15s (from ${fmtTc(currentTime)})`}
+                  </button>
+                  <button
+                    className="btn btn-primary btn-xs"
+                    disabled={masterBusy}
+                    onClick={handleApplyMaster}
+                  >
+                    <Sparkles size={11} /> {masterBusy ? 'Mastering Full MP3...' : 'Apply & Save Mastered MP3'}
+                  </button>
+                </div>
+
+                {masterPreviewUrl && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                    <span style={{ fontSize: 10.5, color: '#67e8f9' }}>15s Mastered Preview (နားထောင်စစ်ကြည့်ပါ):</span>
+                    <audio key={masterPreviewUrl} src={masterPreviewUrl} controls autoPlay style={{ width: '100%', height: 32 }} />
+                  </div>
+                )}
+
+                {masterJob && (
+                  <div>
+                    <div className="row" style={{ justifyContent: 'space-between', fontSize: 11, marginBottom: 4 }}>
+                      <span style={{ color: masterJob.status === 'done' ? '#4ade80' : 'var(--gold)' }}>{masterJob.stage}</span>
+                      <strong>{masterJob.progress || 0}%</strong>
+                    </div>
+                    <div className="progress-track">
+                      <div className="progress-fill" style={{ width: `${masterJob.progress || 0}%` }} />
+                    </div>
+                  </div>
+                )}
+
+                {masterErr && <div style={{ fontSize: 11, color: '#fca5a5' }}>⚠ {masterErr}</div>}
+              </div>
+            )}
             {trimOpen && audio.file && (
               <div style={{ marginTop: 8, padding: 8, background: 'var(--panel-2)', borderRadius: 6, border: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <div className="row" style={{ justifyContent: 'space-between', fontSize: 11.5 }}>
