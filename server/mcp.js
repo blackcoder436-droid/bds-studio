@@ -578,6 +578,25 @@ const MCP_TOOLS = [
       required: ['audio_id'],
     },
   },
+  {
+    name: 'list_pending_revisions',
+    description:
+      'List all episodes currently in pending/redo state that have a redo_reason (submitted from Studio GUI or QA). Includes episode_id, title, redo_reason, assigned_to/owner, queued_at, nonce (dedupe key), animation_id, attempt_count, scene_spec, and current global production_standard. Used by Master Brain on webhook wake or recovery sync.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        owner: {
+          type: 'string',
+          description: 'Optional owner/account filter (matches assigned_to, produced_by, or unassigned episodes).',
+        },
+        include_all_pending: {
+          type: 'boolean',
+          description: 'If true, also include pending episodes without a redo_reason (default false: revisions only).',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 function timingSafeMatch(a, b) {
@@ -1760,6 +1779,61 @@ export function attachMcpEndpoint(app, deps) {
           projectManager.update(project_id, { tracks: { video: nextVideo } });
           return { ok: true, project_id, track: 'video', clip };
         }
+      }
+
+      case 'list_pending_revisions': {
+        const ownerFilter = String(args.owner || '').trim();
+        const includeAllPending = Boolean(args.include_all_pending);
+        const std = episodeManager.getProductionStandard();
+        const allEps = episodeManager.list();
+
+        const revisions = allEps
+          .filter((e) => {
+            const st = String(e.production_status || 'pending').toLowerCase();
+            if (st !== 'pending' && st !== 'redo') return false;
+            const hasReason = Boolean(String(e.redo_reason || '').trim());
+            if (!includeAllPending && !hasReason) return false;
+            if (ownerFilter) {
+              const assigned = e.assigned_to || null;
+              const produced = e.produced_by || null;
+              if (assigned && assigned !== ownerFilter && produced !== ownerFilter) return false;
+            }
+            return true;
+          })
+          .sort((a, b) => String(a.queued_at || '').localeCompare(String(b.queued_at || '')))
+          .map((e) => {
+            const queuedAt = e.queued_at || null;
+            const notes = Array.isArray(e.animation?.revisionNotes) ? e.animation.revisionNotes : [];
+            const latestNote = notes.length ? notes[notes.length - 1] : null;
+            return {
+              episode_id: e.id,
+              title: e.burmeseTitle || e.englishSubtitle || e.id,
+              english_title: e.englishSubtitle || '',
+              production_status: e.production_status || 'pending',
+              redo_reason: e.redo_reason || '',
+              assigned_to: e.assigned_to || null,
+              owner: e.assigned_to || e.produced_by || null,
+              produced_by: e.produced_by || null,
+              queued_at: queuedAt,
+              nonce: queuedAt ? `${e.id}:${queuedAt}` : null,
+              animation_id: e.animation_id || e.animation?.file || null,
+              attempt_count: e.attempt_count || 0,
+              needs_attention: Boolean(e.needs_attention),
+              scene_spec: e.scene_spec || null,
+              latest_revision_note: latestNote,
+            };
+          });
+
+        return {
+          generated_at: new Date().toISOString(),
+          count: revisions.length,
+          production_standard: {
+            version: std.version,
+            updated_at: std.updated_at,
+            standard_text: std.standard_text,
+          },
+          revisions,
+        };
       }
 
       case 'list_episodes': {

@@ -473,7 +473,16 @@ function seedEpisodes() {
   ];
 }
 
-export function createEpisodeManager(dataDir) {
+export function createEpisodeManager(dataDir, managerOpts = {}) {
+  const onRevisionQueued =
+    typeof managerOpts?.onRevisionQueued === 'function' ? managerOpts.onRevisionQueued : null;
+  function notifyRevisionQueued(ep, actor = 'user') {
+    if (!onRevisionQueued || !ep) return;
+    try {
+      onRevisionQueued(ep, { actor, event: 'episode.revision_requested' });
+    } catch {}
+  }
+
   const store = createDiskStore(path.join(dataDir, 'episodes.json'), { episodes: [] });
   const state = store.read();
   if (!Array.isArray(state.episodes)) {
@@ -788,6 +797,7 @@ export function createEpisodeManager(dataDir) {
     ep.updatedAt = Date.now();
     appendLog(ep, prev, 'redo->pending', actor, cleanReason, { action: 'redo_requested', reason: cleanReason });
     save();
+    notifyRevisionQueued(ep, actor);
     return { ok: true, episode: ep };
   }
 
@@ -901,6 +911,7 @@ export function createEpisodeManager(dataDir) {
       state.episodes[idx] = prevSnapshot;
       throw err;
     }
+    notifyRevisionQueued(next, actor);
     return { ok: true, episode: next };
   }
 
@@ -940,6 +951,7 @@ export function createEpisodeManager(dataDir) {
       state.episodes[idx] = prevSnapshot;
       throw err;
     }
+    notifyRevisionQueued(next, actor);
     return { ok: true, episode: next };
   }
 
@@ -1107,6 +1119,17 @@ export function createEpisodeManager(dataDir) {
       if ((cur.attempt_count || 0) >= MAX_ATTEMPTS) nextNeedsAttention = true;
     }
 
+    const isRevisionTransition =
+      ['pending', 'redo'].includes(nextProdStatus) &&
+      Boolean(String(nextRedoReason || '').trim()) &&
+      (nextProdStatus !== prevProdStatus ||
+        String(nextRedoReason || '').trim() !== String(cur.redo_reason || '').trim() ||
+        (patch.queued_at && patch.queued_at !== cur.queued_at));
+
+    const nextQueuedAt = isRevisionTransition
+      ? (patch.queued_at || new Date().toISOString())
+      : (patch.queued_at !== undefined ? patch.queued_at : (cur.queued_at ?? null));
+
     const next = {
       ...cur,
       ...patch,
@@ -1116,6 +1139,7 @@ export function createEpisodeManager(dataDir) {
       claimed_by: nextClaimedBy,
       claimed_at: nextClaimedAt,
       heartbeat_at: nextHeartbeatAt,
+      queued_at: nextQueuedAt,
       redo_reason: nextRedoReason,
       animation_id: nextAnimId,
       produced_by: nextProducedBy,
@@ -1143,6 +1167,9 @@ export function createEpisodeManager(dataDir) {
 
     state.episodes[idx] = next;
     save();
+    if (isRevisionTransition) {
+      notifyRevisionQueued(next, opts.accountLabel || 'studio');
+    }
     return next;
   }
 

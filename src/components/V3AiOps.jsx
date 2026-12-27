@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Activity, HardDrive, Trash2, RefreshCw, Bot, CheckCircle2, RotateCcw, Clock } from 'lucide-react';
+import { Activity, HardDrive, Trash2, RefreshCw, Bot, CheckCircle2, RotateCcw, Clock, Webhook, Send, Save } from 'lucide-react';
 
 function minsAgo(iso) {
   if (!iso) return 'never';
@@ -16,13 +16,84 @@ export default function V3AiOps() {
   const [cleaning, setCleaning] = useState(false);
   const [cleanMsg, setCleanMsg] = useState('');
 
+  // Master Brain Revision Webhook config & live test state
+  const [whUrl, setWhUrl] = useState('');
+  const [whSecret, setWhSecret] = useState('');
+  const [whHeader, setWhHeader] = useState('X-Studio-Webhook-Secret');
+  const [whEnabled, setWhEnabled] = useState(true);
+  const [whInitDone, setWhInitDone] = useState(false);
+  const [whSaving, setWhSaving] = useState(false);
+  const [whTesting, setWhTesting] = useState(false);
+  const [whMsg, setWhMsg] = useState('');
+  const [whErr, setWhErr] = useState('');
+
   const load = async () => {
     try {
       const r = await fetch('/api/ai-ops');
       const d = await r.json();
-      if (r.ok) setData(d);
+      if (r.ok) {
+        setData(d);
+        if (!whInitDone && d.webhook) {
+          setWhUrl(d.webhook.url || '');
+          setWhHeader(d.webhook.secretHeader || 'X-Studio-Webhook-Secret');
+          setWhEnabled(d.webhook.enabled !== false);
+          setWhInitDone(true);
+        }
+      }
     } finally {
       setLoading(false);
+    }
+  };
+
+  const saveWebhookConfig = async () => {
+    setWhSaving(true);
+    setWhMsg('');
+    setWhErr('');
+    try {
+      const r = await fetch('/api/webhooks/revision/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: whUrl.trim(),
+          ...(whSecret.trim() ? { secret: whSecret.trim() } : {}),
+          secretHeader: whHeader.trim() || 'X-Studio-Webhook-Secret',
+          enabled: whEnabled,
+        }),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Failed to save webhook config');
+      setWhSecret('');
+      setWhMsg('Webhook settings saved.');
+      await load();
+    } catch (e) {
+      setWhErr(e.message || String(e));
+    } finally {
+      setWhSaving(false);
+    }
+  };
+
+  const sendTestWebhook = async () => {
+    setWhTesting(true);
+    setWhMsg('');
+    setWhErr('');
+    try {
+      const r = await fetch('/api/webhooks/revision/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const d = await r.json();
+      const del = d.delivery || {};
+      if (del.ok) {
+        setWhMsg(`Webhook delivered (HTTP ${del.status_code}) in ${del.duration_ms}ms!`);
+      } else {
+        setWhErr(del.error || d.error || 'Webhook test failed');
+      }
+      await load();
+    } catch (e) {
+      setWhErr(e.message || String(e));
+    } finally {
+      setWhTesting(false);
     }
   };
 
@@ -152,6 +223,107 @@ export default function V3AiOps() {
             </div>
           );
         })}
+      </div>
+
+      {/* Master Brain Revision Webhook (Instant Wake <5s) */}
+      <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+          <div>
+            <strong style={{ fontSize: 14, color: 'var(--gold)', display: 'flex', alignItems: 'center', gap: 6 }}>
+              <Webhook size={15} color="#22d3ee" /> Master Brain Revision Webhook (Instant Wake)
+            </strong>
+            <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 2 }}>
+              GUI မှာ Revision / Redo နှိပ်လိုက်တာနဲ့ &lt;5s အတွင်း Master Brain endpoint ဆီ POST ပို့ပေးပါတယ် (exponential retry + <code>queued_at</code> nonce dedupe + HMAC-SHA256)။
+            </div>
+          </div>
+          <span className={`pill ${data?.webhook?.configured && data?.webhook?.enabled ? 'ok' : ''}`} style={{ fontSize: 11 }}>
+            {data?.webhook?.configured
+              ? data?.webhook?.enabled
+                ? 'ACTIVE'
+                : 'DISABLED'
+              : 'NOT CONFIGURED'}
+          </span>
+        </div>
+
+        <div className="v3-three-col">
+          <div style={{ gridColumn: 'span 2' }}>
+            <label className="label">Webhook Endpoint URL (or VPS .env MASTER_BRAIN_WEBHOOK_URL)</label>
+            <input
+              className="input"
+              style={{ fontSize: 12 }}
+              placeholder="https://your-master-brain-endpoint/webhook/studio-revision"
+              value={whUrl}
+              onChange={(e) => setWhUrl(e.target.value)}
+            />
+          </div>
+          <div>
+            <label className="label">Secret Header Name</label>
+            <input
+              className="input"
+              style={{ fontSize: 12 }}
+              value={whHeader}
+              onChange={(e) => setWhHeader(e.target.value)}
+            />
+          </div>
+        </div>
+
+        <div className="row" style={{ gap: 8, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+          <div style={{ flex: 1, minWidth: 220 }}>
+            <label className="label">
+              Webhook Secret {data?.webhook?.hasSecret ? `(Saved: ${data.webhook.maskedSecret} — leave blank to keep)` : '(optional)'}
+            </label>
+            <input
+              type="password"
+              className="input"
+              style={{ fontSize: 12 }}
+              placeholder="Enter secret token..."
+              value={whSecret}
+              onChange={(e) => setWhSecret(e.target.value)}
+            />
+          </div>
+          <label className="row" style={{ fontSize: 12, cursor: 'pointer', paddingBottom: 6 }}>
+            <input type="checkbox" checked={whEnabled} onChange={(e) => setWhEnabled(e.target.checked)} />
+            Enabled
+          </label>
+          <button className="btn btn-primary btn-xs" disabled={whSaving} onClick={saveWebhookConfig}>
+            <Save size={12} /> {whSaving ? 'Saving...' : 'Save Webhook'}
+          </button>
+          <button className="btn btn-xs" disabled={whTesting || !whUrl.trim()} onClick={sendTestWebhook}>
+            <Send size={12} /> {whTesting ? 'Sending...' : 'Send Test'}
+          </button>
+        </div>
+
+        {whMsg && <div style={{ fontSize: 11.5, color: '#4ade80' }}>✅ {whMsg}</div>}
+        {whErr && <div style={{ fontSize: 11.5, color: '#fca5a5' }}>⚠ {whErr}</div>}
+
+        {(data?.webhook?.history || []).length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 150, overflowY: 'auto', marginTop: 2 }}>
+            <div style={{ fontSize: 11, color: 'var(--muted)', fontWeight: 600 }}>Recent Deliveries</div>
+            {data.webhook.history.slice(0, 8).map((h, i) => (
+              <div
+                key={`${h.nonce}-${i}`}
+                className="row"
+                style={{
+                  justifyContent: 'space-between',
+                  padding: '4px 8px',
+                  borderRadius: 5,
+                  background: 'var(--panel-2)',
+                  fontSize: 11,
+                  gap: 8,
+                }}
+              >
+                <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                  <span className={`pill ${h.ok ? 'ok' : ''}`} style={!h.ok ? { borderColor: '#ef4444', color: '#fca5a5', fontSize: 10 } : { fontSize: 10 }}>
+                    {h.ok ? `HTTP ${h.status_code}` : h.error || 'FAILED'}
+                  </span>
+                  <strong>{h.title || h.episode_id}</strong>
+                  <span style={{ color: 'var(--muted)' }}>({h.attempts} try · {h.duration_ms}ms)</span>
+                </div>
+                <span style={{ color: 'var(--dim)', whiteSpace: 'nowrap' }}>{minsAgo(h.sent_at)}</span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Live Timeline Feed */}

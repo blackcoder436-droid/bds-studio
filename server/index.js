@@ -21,6 +21,7 @@ import { createTemplateManager } from './templates.js';
 import { createEpisodeManager } from './episodes.js';
 import { createYouTubeManager } from './youtube.js';
 import { createGoogleDriveManager } from './gdrive.js';
+import { createRevisionWebhookManager } from './webhooks.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -55,7 +56,14 @@ const jobsStore = createDiskStore(path.join(DATA_DIR, 'jobs.json'), {});
 const libraryStore = createDiskStore(path.join(DATA_DIR, 'library.json'), {});
 const projectManager = createProjectManager(DATA_DIR);
 const templateManager = createTemplateManager(DATA_DIR);
-const episodeManager = createEpisodeManager(DATA_DIR);
+const revisionWebhookManager = createRevisionWebhookManager(DATA_DIR, {
+  getConfig: loadConfig,
+});
+const episodeManager = createEpisodeManager(DATA_DIR, {
+  onRevisionQueued: (ep, meta) => {
+    revisionWebhookManager.dispatchRevisionWebhook(ep, meta).catch(() => {});
+  },
+});
 const libraryMeta = libraryStore.read();
 function persistLibrary() {
   libraryStore.write(libraryMeta);
@@ -675,7 +683,78 @@ app.get('/api/ai-ops', (_, res) => {
     ...episodeManager.getAiOpsStats(),
     archived_episodes: archivedCount,
     disk: getDiskUsageStats(),
+    webhook: revisionWebhookManager.getStatus(),
   });
+});
+
+// ===== MASTER BRAIN REVISION WEBHOOK (Instant Wake on Revision Submit) =====
+app.get('/api/webhooks/revision', (_, res) => {
+  res.json({ ok: true, webhook: revisionWebhookManager.getStatus() });
+});
+
+app.post('/api/webhooks/revision/config', (req, res) => {
+  try {
+    const body = req.body || {};
+    const patch = {};
+    if (typeof body.url === 'string') {
+      const trimmed = body.url.trim();
+      if (trimmed) {
+        let parsed;
+        try { parsed = new URL(trimmed); } catch {
+          return res.status(400).json({ error: 'Valid http/https webhook URL is required.' });
+        }
+        if (!['http:', 'https:'].includes(parsed.protocol)) {
+          return res.status(400).json({ error: 'Webhook URL must use http or https.' });
+        }
+      }
+      patch.masterBrainWebhookUrl = trimmed;
+    }
+    if (typeof body.secret === 'string') {
+      if (body.secret.trim()) {
+        patch.masterBrainWebhookSecret = body.secret.trim();
+      } else if (body.clearSecret) {
+        patch.masterBrainWebhookSecret = '';
+      }
+    }
+    if (typeof body.secretHeader === 'string' && body.secretHeader.trim()) {
+      patch.masterBrainWebhookSecretHeader = body.secretHeader.trim();
+    }
+    if (typeof body.enabled === 'boolean') {
+      patch.masterBrainWebhookEnabled = body.enabled;
+    }
+    saveConfig(patch);
+    res.json({ ok: true, webhook: revisionWebhookManager.getStatus() });
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
+});
+
+app.post('/api/webhooks/revision/test', async (req, res) => {
+  try {
+    const epId = String(req.body?.episodeId || '').trim();
+    const existing = epId ? episodeManager.get(epId) : episodeManager.listReadOnly()[0];
+    const sampleEp = {
+      id: existing?.id || 'ep-webhook-test',
+      burmeseTitle: existing?.burmeseTitle || 'Webhook Test Episode',
+      englishSubtitle: existing?.englishSubtitle || 'WEBHOOK TEST',
+      production_status: 'pending',
+      redo_reason: String(req.body?.reason || 'Test revision webhook wake from Dhamma Studio'),
+      assigned_to: existing?.assigned_to || existing?.produced_by || 'master-brain',
+      produced_by: existing?.produced_by || 'master-brain',
+      queued_at: new Date().toISOString(),
+      animation_id: existing?.animation_id || existing?.animation?.file || null,
+      attempt_count: existing?.attempt_count || 0,
+    };
+    const delivery = await revisionWebhookManager.dispatchRevisionWebhook(sampleEp, {
+      actor: 'user',
+      event: 'episode.revision_requested.test',
+      isTest: true,
+      force: true,
+    });
+    res.json({ ok: Boolean(delivery.ok), delivery, webhook: revisionWebhookManager.getStatus() });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message || String(err) });
+  }
 });
 
 // ===== GOOGLE DRIVE 5TB ARCHIVE ENDPOINTS =====
