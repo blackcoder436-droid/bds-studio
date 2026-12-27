@@ -146,6 +146,18 @@ export default function V3UnifiedEditor({
   const [masterBusy, setMasterBusy] = useState(false);
   const [masterJob, setMasterJob] = useState(null);
   const [masterErr, setMasterErr] = useState('');
+
+  // Text -> Burmese AI Voice MP3 + 0ms Auto-Synced SRT Generator state
+  const [ttsOpen, setTtsOpen] = useState(false);
+  const [ttsText, setTtsText] = useState(episode?.referenceText || '');
+  const [ttsVoice, setTtsVoice] = useState('my-MM-ThihaNeural');
+  const [ttsRate, setTtsRate] = useState(-8);
+  const [ttsPitch, setTtsPitch] = useState(-2);
+  const [ttsLinePause, setTtsLinePause] = useState(0.38);
+  const [ttsMasterPreset, setTtsMasterPreset] = useState('dhamma_clean');
+  const [ttsBusy, setTtsBusy] = useState(false);
+  const [ttsJob, setTtsJob] = useState(null);
+  const [ttsErr, setTtsErr] = useState('');
   const [trimName, setTrimName] = useState('');
   const [trimBusy, setTrimBusy] = useState(false);
   const [trimMsg, setTrimMsg] = useState('');
@@ -1133,6 +1145,60 @@ export default function V3UnifiedEditor({
     }
   };
 
+  const handleGenerateTts = async () => {
+    const clean = String(ttsText || '').trim();
+    if (!clean) {
+      setTtsErr('အသံထုတ်မယ့် မြန်မာ/ပါဠိ စာသား အရင်ထည့်ပေးပါ။');
+      return;
+    }
+    setTtsBusy(true);
+    setTtsErr('');
+    setTtsJob({ status: 'running', stage: 'Starting Burmese AI Voice + 0ms Auto-SRT...', progress: 5 });
+    try {
+      const resp = await fetch('/api/tts/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: clean,
+          episodeId: episode.id,
+          voice: ttsVoice,
+          ratePercent: ttsRate,
+          pitchHz: ttsPitch,
+          linePauseSec: ttsLinePause,
+          masterPreset: ttsMasterPreset,
+        }),
+      });
+      const d = await resp.json();
+      if (!resp.ok) throw new Error(d.error || 'AI Voice generation failed');
+      const poll = setInterval(async () => {
+        try {
+          const jr = await fetch(`/api/jobs/${d.jobId}`);
+          const jd = await jr.json();
+          setTtsJob(jd);
+          if (jd.status === 'done') {
+            clearInterval(poll);
+            setTtsBusy(false);
+            if (Array.isArray(jd.outputs?.segments)) {
+              setSegments(jd.outputs.segments);
+            }
+            if (onRefresh) onRefresh();
+          } else if (jd.status === 'error') {
+            clearInterval(poll);
+            setTtsBusy(false);
+            setTtsErr(jd.error || 'AI Voice generation failed');
+          }
+        } catch (err) {
+          clearInterval(poll);
+          setTtsBusy(false);
+          setTtsErr(err.message || String(err));
+        }
+      }, 1200);
+    } catch (e) {
+      setTtsErr(e.message || String(e));
+      setTtsBusy(false);
+    }
+  };
+
   const verifyBurnInFrame = async () => {
     setBurnBusy(true);
     try {
@@ -1658,6 +1724,17 @@ export default function V3UnifiedEditor({
                 URL
               </button>
               <button
+                className={`btn btn-xs ${ttsOpen ? 'btn-primary' : ''}`}
+                onClick={() => {
+                  if (!ttsText && episode?.referenceText) setTtsText(episode.referenceText);
+                  setTtsOpen((v) => !v);
+                }}
+                title="Generate 100% Copyright-Free Burmese AI Voice MP3 + 0ms Auto-Synced SRT from Text"
+                style={!ttsOpen ? { borderColor: '#f5c26b', color: '#fde68a' } : undefined}
+              >
+                <Sparkles size={11} /> AI Voice
+              </button>
+              <button
                 className={`btn btn-xs ${trimOpen ? 'btn-primary' : ''}`}
                 disabled={!audio.file}
                 onClick={() => setTrimOpen((v) => !v)}
@@ -1683,6 +1760,138 @@ export default function V3UnifiedEditor({
                 {verifyingAudio ? 'Listening...' : 'Verify MP3'}
               </button>
             </div>
+
+            {ttsOpen && (
+              <div
+                style={{
+                  marginTop: 8,
+                  padding: 10,
+                  background: 'var(--panel-2)',
+                  borderRadius: 7,
+                  border: '1px solid rgba(245, 194, 107, 0.5)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                }}
+              >
+                <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                  <strong style={{ fontSize: 12, color: 'var(--gold)' }}>
+                    Text → Burmese AI Voice MP3 + 0ms Auto-SRT (Copyright 0%)
+                  </strong>
+                  <span style={{ fontSize: 10.5, color: '#4ade80' }}>
+                    အသံ + စာတန်း 0ms ကိုက်ညီအောင် တစ်ခါတည်း ထုတ်ပေးမယ်
+                  </span>
+                </div>
+
+                <textarea
+                  className="textarea font-serif-my"
+                  rows={5}
+                  placeholder="ဒီမှာ မြန်မာတရားတော် / ဂါထာအနက် / နိဒါန်း စာသား ထည့်ပါ (တစ်ကြောင်းချင်း Enter ခွဲရေးရင် စာတန်းလည်း အဲ့ဒီအတိုင်း တစ်ကြောင်းချင်း သပ်သပ်ရပ်ရပ် ထွက်ပါမယ်)..."
+                  value={ttsText}
+                  onChange={(e) => setTtsText(e.target.value)}
+                />
+
+                <div className="v3-two-col">
+                  <div>
+                    <label className="label">AI Voice (အသံရွေးရန်)</label>
+                    <select
+                      className="select"
+                      style={{ padding: '4px 6px', fontSize: 11.5 }}
+                      value={ttsVoice}
+                      onChange={(e) => setTtsVoice(e.target.value)}
+                    >
+                      <option value="my-MM-ThihaNeural">Thiha (မြန်မာ ယောက်ျား · အခမဲ့)</option>
+                      <option value="my-MM-NilarNeural">Nilar (မြန်မာ မိန်းကလေး · အခမဲ့)</option>
+                      <option value="gemini-calm-male">Gemini 3.8 — Calm Dhamma Male (API)</option>
+                      <option value="gemini-serene-female">Gemini 3.8 — Serene Dhamma Female (API)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="label">Atmosphere / Temple Mastering</label>
+                    <select
+                      className="select"
+                      style={{ padding: '4px 6px', fontSize: 11.5 }}
+                      value={ttsMasterPreset}
+                      onChange={(e) => setTtsMasterPreset(e.target.value)}
+                    >
+                      <option value="dhamma_clean">Clean Dhamma EQ + Light Reverb</option>
+                      <option value="temple_rain">Sacred Temple + Soft Rain</option>
+                      <option value="deep_monastic">Temple Reverb + Singing Bowl</option>
+                      <option value="none">Raw Clean Voice Only</option>
+                    </select>
+                  </div>
+                </div>
+
+                {ttsVoice.startsWith('my-MM-') && (
+                  <div className="v3-three-col">
+                    <div>
+                      <label className="label">Speed ({ttsRate >= 0 ? `+${ttsRate}%` : `${ttsRate}%`})</label>
+                      <input
+                        type="range"
+                        min={-25}
+                        max={15}
+                        step={1}
+                        value={ttsRate}
+                        onChange={(e) => setTtsRate(Number(e.target.value))}
+                        style={{ width: '100%', accentColor: '#f5c26b' }}
+                      />
+                    </div>
+                    <div>
+                      <label className="label">Pitch ({ttsPitch >= 0 ? `+${ttsPitch}Hz` : `${ttsPitch}Hz`})</label>
+                      <input
+                        type="range"
+                        min={-10}
+                        max={10}
+                        step={1}
+                        value={ttsPitch}
+                        onChange={(e) => setTtsPitch(Number(e.target.value))}
+                        style={{ width: '100%', accentColor: '#f5c26b' }}
+                      />
+                    </div>
+                    <div>
+                      <label className="label">Line Pause ({ttsLinePause}s)</label>
+                      <input
+                        type="range"
+                        min={0.2}
+                        max={1.2}
+                        step={0.05}
+                        value={ttsLinePause}
+                        onChange={(e) => setTtsLinePause(parseFloat(e.target.value))}
+                        style={{ width: '100%', accentColor: '#22d3ee' }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                  <span style={{ fontSize: 11, color: 'var(--muted)' }}>
+                    {ttsText.trim().length} chars · ~{Math.max(1, Math.ceil(ttsText.trim().length / 45))} cues
+                  </span>
+                  <button
+                    className="btn btn-primary btn-xs"
+                    disabled={ttsBusy || !ttsText.trim()}
+                    onClick={handleGenerateTts}
+                  >
+                    <Sparkles size={11} />{' '}
+                    {ttsBusy ? 'Generating Voice + Subtitles...' : 'Generate AI Voice MP3 + Auto-SRT'}
+                  </button>
+                </div>
+
+                {ttsJob && (
+                  <div>
+                    <div className="row" style={{ justifyContent: 'space-between', fontSize: 11, marginBottom: 4 }}>
+                      <span style={{ color: ttsJob.status === 'done' ? '#4ade80' : 'var(--gold)' }}>{ttsJob.stage}</span>
+                      <strong>{ttsJob.progress || 0}%</strong>
+                    </div>
+                    <div className="progress-track">
+                      <div className="progress-fill" style={{ width: `${ttsJob.progress || 0}%` }} />
+                    </div>
+                  </div>
+                )}
+
+                {ttsErr && <div style={{ fontSize: 11, color: '#fca5a5' }}>⚠ {ttsErr}</div>}
+              </div>
+            )}
 
             {masterOpen && audio.file && (
               <div

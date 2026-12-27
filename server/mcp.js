@@ -597,6 +597,31 @@ const MCP_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'generate_tts_voice',
+    description:
+      'Generate 100% copyright-free original Burmese AI Voice MP3 + 0ms-synced SRT subtitles directly from Burmese/Pali text. Supports Free unlimited Edge-TTS Burmese voices (my-MM-ThihaNeural male, my-MM-NilarNeural female) and Gemini 3.8 Flash TTS, plus optional 1-click Temple Reverb / Soft Rain mastering. Auto-attaches audio + synced subtitles to episode_id if provided. Returns job_id.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'Burmese/Pali script text to narrate.' },
+        episode_id: { type: 'string', description: 'Optional episode_id to auto-attach MP3 & 0ms-synced subtitles to.' },
+        voice: {
+          type: 'string',
+          enum: ['my-MM-ThihaNeural', 'my-MM-NilarNeural', 'gemini-calm-male', 'gemini-serene-female'],
+          description: 'Voice ID (default my-MM-ThihaNeural: free calm Burmese male).',
+        },
+        rate_percent: { type: 'number', description: 'Speaking speed adjustment -30..25 (default -8 for calm Dhamma pacing).' },
+        pitch_hz: { type: 'number', description: 'Pitch adjustment -15..15 Hz (default -2).' },
+        master_preset: {
+          type: 'string',
+          enum: ['none', 'dhamma_clean', 'temple_rain', 'deep_monastic'],
+          description: 'Optional built-in Temple Reverb / Ambience mastering preset (default dhamma_clean).',
+        },
+      },
+      required: ['text'],
+    },
+  },
 ];
 
 function timingSafeMatch(a, b) {
@@ -2190,6 +2215,32 @@ export function attachMcpEndpoint(app, deps) {
           job_id: d.jobId,
           status: 'running',
           note: 'Poll get_job(job_id) until done; subtitles auto-save to the episode.',
+        };
+      }
+
+      case 'generate_tts_voice': {
+        const resp = await fetch(`http://127.0.0.1:${process.env.PORT || 3456}/api/tts/generate`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(getMcpToken() ? { Authorization: `Bearer ${getMcpToken()}` } : {}),
+          },
+          body: JSON.stringify({
+            text: args.text,
+            episodeId: args.episode_id || '',
+            voice: args.voice || 'my-MM-ThihaNeural',
+            ratePercent: args.rate_percent ?? -8,
+            pitchHz: args.pitch_hz ?? -2,
+            masterPreset: args.master_preset || 'dhamma_clean',
+          }),
+        });
+        const d = await resp.json();
+        if (!resp.ok) throw new Error(d.error || 'generate_tts_voice failed');
+        return {
+          ok: true,
+          job_id: d.jobId,
+          status: 'running',
+          note: 'Poll get_job(job_id) until done; MP3 + 0ms-synced subtitles auto-save to the episode.',
         };
       }
 

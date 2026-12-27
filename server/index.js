@@ -23,6 +23,7 @@ import { createYouTubeManager } from './youtube.js';
 import { createGoogleDriveManager } from './gdrive.js';
 import { createRevisionWebhookManager } from './webhooks.js';
 import { buildAudioMasterFilterComplex } from './audioMaster.js';
+import { generateBurmeseTtsAndSrt, TTS_VOICES } from './ttsGenerator.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2497,6 +2498,157 @@ app.post('/api/audio/master', async (req, res) => {
         jobState.status = 'error';
         jobState.error = err.message || String(err);
         jobState.stage = 'Audio mastering failed';
+        jobState.heartbeatAt = new Date().toISOString();
+        persistJobs();
+      }
+    })();
+  } catch (err) {
+    res.status(500).json({ error: err.message || String(err) });
+  }
+});
+
+// ===== TEXT -> BURMESE AI VOICE MP3 + 0ms AUTO-SYNCED SRT (100% Original Copyright-Free Audio) =====
+app.get('/api/tts/voices', (_, res) => {
+  res.json({
+    ok: true,
+    voices: TTS_VOICES,
+    hasGeminiKey: Boolean(getGeminiKey()),
+  });
+});
+
+app.post('/api/tts/generate', async (req, res) => {
+  try {
+    const text = String(req.body?.text || '').trim();
+    const episodeId = String(req.body?.episodeId || '').trim();
+    const voice = String(req.body?.voice || 'my-MM-ThihaNeural').trim();
+    const ratePercent = Math.max(-30, Math.min(25, Number(req.body?.ratePercent ?? -8)));
+    const pitchHz = Math.max(-15, Math.min(15, Number(req.body?.pitchHz ?? -2)));
+    const linePauseSec = Math.max(0.15, Math.min(2.0, Number(req.body?.linePauseSec ?? 0.38)));
+    const paraPauseSec = Math.max(0.3, Math.min(3.5, Number(req.body?.paraPauseSec ?? 0.85)));
+    const maxChars = Math.max(24, Math.min(68, Number(req.body?.maxChars ?? 48)));
+    const masterPreset = String(req.body?.masterPreset || 'none').trim();
+    const customName = String(req.body?.name || '').trim();
+    const backupToDrive = req.body?.backupToDrive !== false;
+
+    if (!text) return res.status(400).json({ error: 'စာသား (Script text) ထည့်ပေးပါ။' });
+    if (text.length > 40000) return res.status(400).json({ error: 'Text is too long (max 40,000 chars per generation).' });
+
+    const origin = `${req.protocol}://${req.get('host')}`;
+    const jobId = `tts-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const jobState = {
+      id: jobId,
+      status: 'running',
+      stage: 'Starting Burmese AI Voice + Auto-SRT generation...',
+      progress: 4,
+      heartbeatAt: new Date().toISOString(),
+      outputs: {},
+      meta: { episodeId, voice, masterPreset },
+      error: null,
+    };
+    jobs.set(jobId, jobState);
+    persistJobs();
+    res.json({ jobId });
+
+    (async () => {
+      try {
+        const filename = `audio-tts-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.mp3`;
+        const outPath = path.join(UPLOADS_DIR, filename);
+
+        const result = await generateBurmeseTtsAndSrt({
+          text,
+          voice,
+          ratePercent,
+          pitchHz,
+          linePauseSec,
+          paraPauseSec,
+          maxChars,
+          masterPreset,
+          outMp3Path: outPath,
+          apiKey: getGeminiKey(),
+          pythonBin: getPythonExecutable(),
+          ffmpegBin: ffmpegPath || 'ffmpeg',
+          runFfmpeg,
+          probeDuration,
+          tempDir: OUTPUTS_DIR,
+          onProgress: (pct, stage) => {
+            jobState.progress = Math.min(95, pct);
+            jobState.stage = stage;
+            jobState.heartbeatAt = new Date().toISOString();
+            persistJobs();
+          },
+        });
+
+        const curEp = episodeId ? episodeManager.get(episodeId) : null;
+        const baseTitle = customName || curEp?.burmeseTitle || 'dhamma_ai_voice';
+        const displayName = /\.mp3$/i.test(baseTitle) ? baseTitle : `${baseTitle} (AI Voice).mp3`;
+
+        libraryMeta[filename] = {
+          originalName: displayName,
+          ttsVoice: voice,
+          ttsEngine: result.engine,
+          masterPreset,
+          mediaType: 'audio',
+          uploadedAt: Date.now(),
+        };
+        persistLibrary();
+
+        let episode = null;
+        if (curEp) {
+          episode = episodeManager.update(episodeId, {
+            referenceText: text,
+            audio: {
+              ...(curEp.audio || {}),
+              status: 'ready',
+              file: filename,
+              url: `/uploads/${filename}`,
+              duration: result.duration,
+              ttsVoice: voice,
+              ttsEngine: result.engine,
+            },
+            subtitles: {
+              ...(curEp.subtitles || {}),
+              status: result.segments.length ? 'ready' : 'pending',
+              segments: result.segments,
+            },
+          });
+        }
+
+        let driveBackup = null;
+        if (backupToDrive && youtubeManager.getStatus(origin).driveConnected) {
+          jobState.stage = 'Backing up AI Voice MP3 to 5TB Google Drive...';
+          jobState.progress = 97;
+          persistJobs();
+          try {
+            driveBackup = await gdriveManager.archiveAudioToLibrary({
+              filePath: outPath,
+              displayName,
+              fallbackOrigin: origin,
+            });
+          } catch {}
+        }
+
+        jobState.status = 'done';
+        jobState.progress = 100;
+        jobState.stage = `✅ AI Voice MP3 (${result.duration}s) + ${result.segments.length} 0ms-Synced Subtitles Ready!`;
+        jobState.heartbeatAt = new Date().toISOString();
+        jobState.outputs = {
+          audio_id: filename,
+          filename,
+          url: `/uploads/${filename}`,
+          name: displayName,
+          duration: result.duration,
+          engine: result.engine,
+          voice,
+          segments: result.segments,
+          cues_count: result.segments.length,
+          driveBackup,
+          episode,
+        };
+        persistJobs();
+      } catch (err) {
+        jobState.status = 'error';
+        jobState.error = err.message || String(err);
+        jobState.stage = 'AI Voice generation failed';
         jobState.heartbeatAt = new Date().toISOString();
         persistJobs();
       }
