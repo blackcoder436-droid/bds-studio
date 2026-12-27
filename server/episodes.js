@@ -159,6 +159,106 @@ const PARITTA_SCENE_SPECS = [
   },
 ];
 
+// High-view full-MP3 Dhamma Episodes (complete scene specs, distinct settings for Scene Variety Guard)
+const MAJOR_DHAMMA_SPECS = [
+  {
+    id: 'ep-patthana-03',
+    slotTime: '10:00',
+    rounds: 1,
+    burmeseTitle: 'ပဋ္ဌာန်း ၂၄ ပစ္စည်း',
+    englishSubtitle: 'PATTHANA 24 PACCAYA',
+    scene_spec: {
+      place: 'ရွှေရောင်တန်ဆောင်း စကြဝဠာကောင်းကင်အောက်',
+      time_of_day: 'ညဦးယံ ကြည်လင်',
+      colour: 'ရွှေရောင်ခြည်၊ နက်ပြာ',
+      key_motion: 'ရောင်ခြည်တော်ဖြာ၊ ကြယ်စင်လင်း၊ တိမ်ပါးရွေ့',
+      thumbnail_text_mm: 'ပဋ္ဌာန်း ၂၄ ပစ္စည်း',
+      thumbnail_text_en: 'PATTHANA 24 PACCAYA',
+      standard: DEFAULT_SCENE_STANDARD,
+    },
+  },
+  {
+    id: 'ep-dhammacakka-04',
+    slotTime: '18:00',
+    rounds: 1,
+    burmeseTitle: 'ဓမ္မစကြာတရားတော်',
+    englishSubtitle: 'DHAMMACAKKA SUTTA',
+    scene_spec: {
+      place: 'မိဂဒါဝုန် သမင်တော ကျောက်တိုင်အနီး',
+      time_of_day: 'ညနေ နေဝင်ချိန်',
+      colour: 'ရွှေလိမ္မော်၊ ပယင်းရောင်',
+      key_motion: 'နေရောင်ခြည်ဖြာ၊ သစ်ရွက်လှုပ်၊ ငှက်ပျံ',
+      thumbnail_text_mm: 'ဓမ္မစကြာတရားတော်',
+      thumbnail_text_en: 'DHAMMACAKKA SUTTA',
+      standard: DEFAULT_SCENE_STANDARD,
+    },
+  },
+  {
+    id: 'ep-mahasamaya-05',
+    slotTime: '21:00',
+    rounds: 1,
+    burmeseTitle: 'မဟာသမယသုတ်',
+    englishSubtitle: 'MAHASAMAYA SUTTA',
+    scene_spec: {
+      place: 'မဟာဝုန်တောကြီး လရောင်အောက်',
+      time_of_day: 'လပြည့်ည',
+      colour: 'ငွေလရောင်၊ စိမ်းပြာနက်',
+      key_motion: 'မြူခိုးရွေ့၊ ပိုးစုန်းကြူးလင်း၊ အလင်းစက်ကြွေ',
+      thumbnail_text_mm: 'မဟာသမယသုတ်',
+      thumbnail_text_en: 'MAHASAMAYA SUTTA',
+      standard: DEFAULT_SCENE_STANDARD,
+    },
+  },
+  {
+    id: 'ep-anattalakkhana-06',
+    slotTime: '19:00',
+    rounds: 1,
+    burmeseTitle: 'အနတ္တလက္ခဏသုတ်',
+    englishSubtitle: 'ANATTALAKKHANA SUTTA',
+    scene_spec: {
+      place: 'ဗောဓိညောင်ပင်ရိပ် ကျောက်ပြင်ပေါ်',
+      time_of_day: 'နေ့လယ်ခင်း အေးချမ်း',
+      colour: 'ရွှေဝါနု၊ မြစိမ်းရောင်',
+      key_motion: 'ညောင်ရွက်ကြွေကျ၊ အလင်းတန်းဖြာ၊ တိမ်ရွေ့',
+      thumbnail_text_mm: 'အနတ္တလက္ခဏသုတ်',
+      thumbnail_text_en: 'ANATTALAKKHANA SUTTA',
+      standard: DEFAULT_SCENE_STANDARD,
+    },
+  },
+  {
+    id: 'ep-guntawkoncha-07',
+    slotTime: '06:00',
+    rounds: 9,
+    burmeseTitle: 'ဂုဏ်တော်ကွန်ချာ',
+    englishSubtitle: 'GUNTAW KONCHA',
+    scene_spec: {
+      place: 'ပုဂံရှေးဟောင်းစေတီတော် မြေပြင်',
+      time_of_day: 'နံနက်နေထွက်ချိန်',
+      colour: 'ရွှေနေခြည်၊ ပန်းနုရောင်',
+      key_motion: 'မြူခိုးဖြတ်ရွေ့၊ ငှက်အုပ်ပျံ၊ တိမ်ရွေ့',
+      thumbnail_text_mm: 'ဂုဏ်တော်ကွန်ချာ',
+      thumbnail_text_en: 'GUNTAW KONCHA',
+      standard: DEFAULT_SCENE_STANDARD,
+    },
+  },
+  {
+    id: 'ep-sambuddhe-08',
+    slotTime: '20:00',
+    rounds: 9,
+    burmeseTitle: 'သမ္ဗုဒ္ဓေဂါထာတော်',
+    englishSubtitle: 'SAMBUDDHE GATHA',
+    scene_spec: {
+      place: 'ကြာကန်ဘေး ဆီမီးထွန်း ကျောက်တန်ဆောင်း',
+      time_of_day: 'ဆည်းဆာ ညနေခင်း',
+      colour: 'ဆီမီးရွှေ၊ ခရမ်းပြာနက်',
+      key_motion: 'ရေကန်လှိုင်းလှုပ်၊ ဆီမီးရောင်တောက်၊ မီးပုံးပျံလွင့်',
+      thumbnail_text_mm: 'သမ္ဗုဒ္ဓေဂါထာတော်',
+      thumbnail_text_en: 'SAMBUDDHE GATHA',
+      standard: DEFAULT_SCENE_STANDARD,
+    },
+  },
+];
+
 function normalizeSceneSpec(spec = null, fallbackTitleMm = '', fallbackTitleEn = '') {
   if (!spec || typeof spec !== 'object') return null;
   return {
@@ -463,6 +563,68 @@ export function createEpisodeManager(dataDir) {
         youtube: { status: 'pending', title: '', description: '', tags: '', visibility: 'unlisted', videoId: '', videoUrl: '', studioUrl: '', uploadedAt: null },
         createdAt: now + 10 + i,
         updatedAt: now + 10 + i,
+      });
+      migrated = true;
+    }
+  }
+
+  // Non-destructively seed & enrich the 6 Major Full-MP3 Dhamma Episodes (Patthana, Dhammacakka, Mahasamaya, Anattalakkhana, Guntaw Koncha, Sambuddhe)
+  for (let i = 0; i < MAJOR_DHAMMA_SPECS.length; i++) {
+    const seed = MAJOR_DHAMMA_SPECS[i];
+    const existing = state.episodes.find((e) => e.id === seed.id);
+    if (existing) {
+      if (!existing.scene_spec || !existing.scene_spec.place) {
+        existing.scene_spec = { ...seed.scene_spec };
+        migrated = true;
+      }
+    } else {
+      state.episodes.push({
+        id: seed.id,
+        slotTime: seed.slotTime,
+        scheduleDate: today,
+        burmeseTitle: seed.burmeseTitle,
+        englishSubtitle: seed.englishSubtitle,
+        sayadawName: 'မင်းကွန်းတိပိဋကဓရ ဆရာတော်ဘုရားကြီး',
+        referenceText: '',
+        templateId: 'tpl-kyar-yeik-default',
+        rounds: seed.rounds || 1,
+        approved: false,
+        skipped: false,
+        production_status: 'pending',
+        claimed_by: null,
+        claimed_at: null,
+        heartbeat_at: null,
+        queued_at: null,
+        attempt_count: 0,
+        redo_reason: null,
+        animation_id: null,
+        produced_by: null,
+        assigned_to: null,
+        standard_version_at_claim: null,
+        needs_attention: false,
+        production_logs: [],
+        scene_spec: { ...seed.scene_spec },
+        animation: {
+          status: 'pending',
+          file: '',
+          url: '',
+          mediaType: 'video',
+          speed: 1.0,
+          crossfadeSec: 0.5,
+          revisionNotes: [],
+          versions: [],
+        },
+        audio: { status: 'pending', file: '', url: '', duration: 0, trimStart: 0, volume: 1.0 },
+        subtitles: {
+          status: 'pending',
+          segments: [],
+          style: { fontSize: 58, marginV: 74, textColor: '#ffffff', boxEnabled: true, boxOpacity: 0.68 },
+        },
+        thumbnail: { status: 'pending', url: '' },
+        export: { status: 'pending', jobId: '', videoUrl: '', downloadVideoUrl: '', mySrtUrl: '', enSrtUrl: '' },
+        youtube: { status: 'pending', title: '', description: '', tags: '', visibility: 'unlisted', videoId: '', videoUrl: '', studioUrl: '', uploadedAt: null },
+        createdAt: now + 100 + i,
+        updatedAt: now + 100 + i,
       });
       migrated = true;
     }

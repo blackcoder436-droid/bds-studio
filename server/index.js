@@ -10,7 +10,7 @@ import ffmpegPath from 'ffmpeg-static';
 import ffprobeStatic from 'ffprobe-static';
 import { generateAssContent, generateSrtContent, getDefaultMyanmarFont } from './subtitles.js';
 import { transcribeAudioWithGemini, generateVisualWithGemini } from './ai.js';
-import { splitAudioIntoChunks, generateAiSrtForAudio, retranscribeAudioRange } from './aiSrt.js';
+import { splitAudioIntoChunks, generateAiSrtForAudio, retranscribeAudioRange, verifyAudioWithGemini } from './aiSrt.js';
 import { auditAndFixSubtitles, fillMissingSpeechGapsWithAi, cleanAndProofreadPaliSubtitles } from './subAudit.js';
 import { attachMcpEndpoint, checkWhisperAvailable, runWhisperAlignForApi, renderThumbnailV3 } from './mcp.js';
 import { attachMcpOAuth } from './mcpOAuth.js';
@@ -1665,20 +1665,56 @@ app.post('/api/import/audio-url', async (req, res) => {
 
     let episode = null;
     const durationWarnings = [];
-    if (duration > 600) {
-      durationWarnings.push(`Duration is ${(duration / 60).toFixed(1)} min — looks like a long talk/sermon rather than a single Sutta chant (1.5–10 min).`);
-    } else if (duration > 0 && duration < 20) {
+    if (duration > 0 && duration < 20) {
       durationWarnings.push(`Duration is very short (${duration}s) — may be incomplete.`);
     }
 
+    // Auto-verify opening 45s via Gemini 3.5 Flash when API key is available so wrong MP3s are caught immediately!
+    let verifyResult = null;
+    const targetEp = episodeId ? episodeManager.get(episodeId) : null;
+    const expectedTitle = targetEp?.burmeseTitle || customName.replace(/\.mp3$/i, '') || '';
+    const apiKey = getGeminiKey();
+    if (apiKey) {
+      try {
+        verifyResult = await verifyAudioWithGemini({
+          audioPath: fullPath,
+          expectedTitle,
+          apiKey,
+          runFfmpeg,
+          probeDuration,
+          tempDir: OUTPUTS_DIR,
+        });
+        if (Array.isArray(verifyResult.warnings)) {
+          durationWarnings.push(...verifyResult.warnings);
+        }
+      } catch {}
+    }
+
     if (episodeId) {
+      const audioStatus = verifyResult?.matches_expected === false ? 'mismatch' : verifyResult?.matches_expected === true ? 'ready' : 'review';
       episode = episodeManager.update(episodeId, {
         audio: {
-          status: 'review',
+          status: audioStatus,
           file: filename,
           url: `/uploads/${filename}`,
           sourceUrl: rawUrl,
           duration,
+          ...(verifyResult
+            ? {
+                verify: {
+                  engine: verifyResult.engine,
+                  detected_title_mm: verifyResult.detected_title_mm,
+                  detected_title_en: verifyResult.detected_title_en,
+                  audio_type: verifyResult.audio_type,
+                  matches_expected: verifyResult.matches_expected,
+                  mismatch_reason: verifyResult.mismatch_reason,
+                  transcript_preview: verifyResult.transcript_preview,
+                  warnings: verifyResult.warnings,
+                  duration_sec: verifyResult.duration_sec,
+                  verifiedAt: new Date().toISOString(),
+                },
+              }
+            : {}),
         },
       });
     }
@@ -1704,6 +1740,7 @@ app.post('/api/import/audio-url', async (req, res) => {
       duration,
       bytes: buf.length,
       warnings: durationWarnings,
+      verify: verifyResult,
       driveBackup,
       episode,
     });
@@ -1754,27 +1791,47 @@ app.post('/api/audio/verify', async (req, res) => {
   try {
     const audioFile = path.basename(String(req.body?.audioFile || ''));
     const episodeId = String(req.body?.episodeId || '').trim();
-    const expectedTitle = String(req.body?.expectedTitle || '').trim();
+    const curEp = episodeId ? episodeManager.get(episodeId) : null;
+    const expectedTitle = String(req.body?.expectedTitle || curEp?.burmeseTitle || '').trim();
     if (!audioFile) return res.status(400).json({ error: 'audioFile is required' });
     const fullPath = path.join(UPLOADS_DIR, audioFile);
     if (!fs.existsSync(fullPath)) return res.status(404).json({ error: 'Audio file not found' });
 
-    const result = await runVerifyAudio(fullPath, expectedTitle);
-    if (episodeId) {
-      const cur = episodeManager.get(episodeId);
-      if (cur) {
-        episodeManager.update(episodeId, {
-          audio: {
-            ...(cur.audio || {}),
-            verify: {
-              transcript_preview: result.transcript_preview || '',
-              warnings: result.warnings || [],
-              duration_sec: result.duration_sec,
-              verifiedAt: new Date().toISOString(),
-            },
+    const apiKey = getGeminiKey();
+    let result;
+    if (apiKey) {
+      result = await verifyAudioWithGemini({
+        audioPath: fullPath,
+        expectedTitle,
+        apiKey,
+        runFfmpeg,
+        probeDuration,
+        tempDir: OUTPUTS_DIR,
+      });
+    } else {
+      result = await runVerifyAudio(fullPath, expectedTitle);
+    }
+
+    if (curEp) {
+      const nextStatus = result.matches_expected === false ? 'mismatch' : result.matches_expected === true ? 'ready' : curEp.audio?.status || 'ready';
+      episodeManager.update(episodeId, {
+        audio: {
+          ...(curEp.audio || {}),
+          status: nextStatus,
+          verify: {
+            engine: result.engine || 'whisper',
+            detected_title_mm: result.detected_title_mm || '',
+            detected_title_en: result.detected_title_en || '',
+            audio_type: result.audio_type || '',
+            matches_expected: result.matches_expected ?? null,
+            mismatch_reason: result.mismatch_reason || '',
+            transcript_preview: result.transcript_preview || '',
+            warnings: result.warnings || [],
+            duration_sec: result.duration_sec,
+            verifiedAt: new Date().toISOString(),
           },
-        });
-      }
+        },
+      });
     }
     res.json(result);
   } catch (err) {

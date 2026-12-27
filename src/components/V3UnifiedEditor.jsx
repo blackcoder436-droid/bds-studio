@@ -1559,9 +1559,9 @@ export default function V3UnifiedEditor({
                 className="btn btn-xs"
                 disabled={!audio.file || verifyingAudio}
                 onClick={handleVerifyAudio}
-                title="Verify first 35s spoken content with Whisper to catch wrong Sutta/sermon MP3s"
+                title="Verify opening 45s with Gemini 3.5 Flash Audio to confirm exact Sutta matches episode title"
               >
-                {verifyingAudio ? 'Checking...' : 'Verify MP3'}
+                {verifyingAudio ? 'Listening...' : 'Verify MP3'}
               </button>
             </div>
             {trimOpen && audio.file && (
@@ -1610,15 +1610,59 @@ export default function V3UnifiedEditor({
               </div>
             )}
             {audioVerifyResult && (
-              <div style={{ marginTop: 6, padding: '6px 8px', background: 'var(--panel-2)', borderRadius: 6, border: '1px solid var(--border)', fontSize: 11, lineHeight: 1.45 }}>
-                <div style={{ color: 'var(--gold)', fontWeight: 600 }}>
-                  First 35s Audio Check ({audioVerifyResult.duration_sec ? `${audioVerifyResult.duration_sec}s` : ''}):
+              <div
+                style={{
+                  marginTop: 6,
+                  padding: '8px 10px',
+                  background:
+                    audioVerifyResult.matches_expected === false
+                      ? 'rgba(239, 68, 68, 0.14)'
+                      : audioVerifyResult.matches_expected === true
+                        ? 'rgba(34, 197, 94, 0.1)'
+                        : 'var(--panel-2)',
+                  borderRadius: 6,
+                  border: `1px solid ${
+                    audioVerifyResult.matches_expected === false
+                      ? '#ef4444'
+                      : audioVerifyResult.matches_expected === true
+                        ? 'rgba(34, 197, 94, 0.45)'
+                        : 'var(--border)'
+                  }`,
+                  fontSize: 11.5,
+                  lineHeight: 1.45,
+                }}
+              >
+                <div className="row" style={{ justifyContent: 'space-between', gap: 6 }}>
+                  <strong
+                    style={{
+                      color:
+                        audioVerifyResult.matches_expected === false
+                          ? '#f87171'
+                          : audioVerifyResult.matches_expected === true
+                            ? '#4ade80'
+                            : 'var(--gold)',
+                    }}
+                  >
+                    {audioVerifyResult.matches_expected === false
+                      ? '❌ MISMATCH — အသံဖိုင် မှားနေပါတယ်!'
+                      : audioVerifyResult.matches_expected === true
+                        ? '✅ MATCH — တရားတော်အသံဖိုင် မှန်ကန်ပါတယ်'
+                        : 'Audio Check (45s)'}
+                    {audioVerifyResult.detected_title_mm ? ` • ${audioVerifyResult.detected_title_mm}` : ''}
+                  </strong>
+                  <span style={{ fontSize: 10.5, color: 'var(--muted)' }}>
+                    {audioVerifyResult.audio_type ? `${audioVerifyResult.audio_type} • ` : ''}
+                    {audioVerifyResult.duration_sec ? fmtTc(audioVerifyResult.duration_sec) : ''}
+                    {audioVerifyResult.engine ? ` (${audioVerifyResult.engine})` : ''}
+                  </span>
                 </div>
-                <div style={{ color: 'var(--text)', marginTop: 2 }}>
-                  {audioVerifyResult.transcript_preview || '(No speech text detected)'}
-                </div>
+                {audioVerifyResult.transcript_preview && (
+                  <div className="font-serif-my" style={{ color: 'var(--text)', marginTop: 4, fontSize: 11.5 }}>
+                    {audioVerifyResult.transcript_preview}
+                  </div>
+                )}
                 {(audioVerifyResult.warnings || []).map((w, idx) => (
-                  <div key={idx} style={{ color: '#fca5a5', marginTop: 3 }}>⚠️ {w}</div>
+                  <div key={idx} style={{ color: '#fca5a5', marginTop: 3, fontWeight: 600 }}>{w}</div>
                 ))}
               </div>
             )}

@@ -548,13 +548,13 @@ const MCP_TOOLS = [
   {
     name: 'verify_audio',
     description:
-      'Fast (~4s) first-35s Whisper content verification + duration sanity check for an MP3 in Studio. Returns duration_sec, transcript_preview of the opening 35s, and warnings (e.g. if duration >10 min sermon instead of a short Sutta chant). Master Brain MUST run this to confirm the MP3 actually recites the intended Sutta before aligning or composing.',
+      'Fast (~3s) real audio verification using Gemini 3.5 Flash on the opening 45 seconds of an MP3. Returns detected_title_mm, detected_title_en, audio_type (chanting/sermon), clean Myanmar/Pali opening_transcript, matches_expected (true/false), and mismatch_reason. ALWAYS verify before composing so a wrong Dhamma MP3 never ships!',
     inputSchema: {
       type: 'object',
       properties: {
         audio_id: { type: 'string', description: 'Audio filename in Studio uploads/.' },
-        episode_id: { type: 'string', description: 'Optional episode_id to save verification notes on.' },
-        expected_title: { type: 'string', description: 'Expected Sutta title / opening phrase hint.' },
+        episode_id: { type: 'string', description: 'Optional episode_id to save verification status (ready vs mismatch) on.' },
+        expected_title: { type: 'string', description: 'Expected Dhamma Sutta/Talk title to verify against.' },
       },
       required: ['audio_id'],
     },

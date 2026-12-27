@@ -515,3 +515,97 @@ export async function retranscribeAudioRange({
     } catch {}
   }
 }
+
+/**
+ * Fast (~3s) Real Audio Content Verifier using Gemini 3.5 Flash on the first 45s of an MP3.
+ * Identifies exact Myanmar/Pali Dhamma Sutta/Talk, distinguishes chanting vs sermon,
+ * and flags MISMATCH immediately if the MP3 does not match expectedTitle!
+ */
+export async function verifyAudioWithGemini({
+  audioPath,
+  expectedTitle = '',
+  apiKey,
+  runFfmpeg,
+  probeDuration,
+  tempDir,
+}) {
+  if (!apiKey) {
+    throw new Error('Gemini API key not configured.');
+  }
+  const totalDur = Number(((await probeDuration(audioPath)) || 0).toFixed(2));
+  const sampleDur = Math.min(45, Math.max(5, totalDur || 45));
+  const workDir = path.join(tempDir, `verify45-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  fs.mkdirSync(workDir, { recursive: true });
+
+  try {
+    const clipPath = path.join(workDir, 'opening_45s.mp3');
+    await runFfmpeg([
+      '-y',
+      '-ss', '0',
+      '-t', String(sampleDur),
+      '-i', audioPath,
+      '-vn', '-ac', '1', '-ar', '24000',
+      '-c:a', 'libmp3lame', '-b:a', '64k',
+      clipPath,
+    ]);
+
+    const audioBase64 = fs.readFileSync(clipPath).toString('base64');
+    const expLine = expectedTitle
+      ? `Expected Dhamma Episode Title: "${expectedTitle}". Check strictly whether this audio actually recites/teaches "${expectedTitle}" (set matches_expected=true ONLY if it truly matches, or false if it is a different Sutta/sermon/intro-only mismatch).`
+      : 'No expected title was provided — set matches_expected=null and identify the exact Dhamma title heard.';
+
+    const prompt = [
+      'Listen carefully to the first 45 seconds of this Myanmar/Pali Buddhist audio recording.',
+      expLine,
+      'Return ONLY a valid JSON object (no markdown) with these exact keys:',
+      '{',
+      '  "detected_title_mm": "တကယ်ရွတ်ဖတ်/ဟောကြားနေသော တရားတော်အမည် (မြန်မာ Unicode)",',
+      '  "detected_title_en": "English Sutta/Dhamma title",',
+      '  "audio_type": "chanting | sermon | music | other",',
+      '  "opening_transcript": "First 2-4 spoken/chanted lines in clean Myanmar Unicode (NO Thai/Latin)",',
+      '  "matches_expected": true,',
+      '  "mismatch_reason": "Empty string if match, otherwise short clear Burmese + English reason why it does NOT match",',
+      '  "confidence": "high | medium | low"',
+      '}',
+    ].join('\n');
+
+    const res = await callGeminiAudioSrt({ apiKey, audioBase64, prompt });
+    const raw = String(res.text || '').trim();
+    const s0 = raw.indexOf('{');
+    const s1 = raw.lastIndexOf('}');
+    let parsed = {};
+    if (s0 !== -1 && s1 > s0) {
+      try {
+        parsed = JSON.parse(raw.slice(s0, s1 + 1));
+      } catch {}
+    }
+
+    const warnings = [];
+    if (expectedTitle && parsed.matches_expected === false) {
+      warnings.push(
+        `❌ MISMATCH: ${parsed.mismatch_reason || `Expected "${expectedTitle}", but audio is "${parsed.detected_title_mm || 'different content'}"!`}`
+      );
+    }
+    if (parsed.audio_type === 'sermon' && totalDur > 600) {
+      warnings.push(`ℹ️ Detected Dhamma Talk / Sermon (${(totalDur / 60).toFixed(1)} min) rather than short chanting.`);
+    }
+
+    return {
+      ok: true,
+      engine: res.model,
+      duration_sec: totalDur,
+      detected_title_mm: String(parsed.detected_title_mm || '').trim(),
+      detected_title_en: String(parsed.detected_title_en || '').trim(),
+      audio_type: String(parsed.audio_type || 'chanting').trim(),
+      transcript_preview: String(parsed.opening_transcript || raw.slice(0, 300)).trim(),
+      matches_expected: expectedTitle ? (parsed.matches_expected === false ? false : true) : null,
+      mismatch_reason: String(parsed.mismatch_reason || '').trim(),
+      confidence: String(parsed.confidence || 'high'),
+      warnings,
+    };
+  } finally {
+    try {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    } catch {}
+  }
+}
