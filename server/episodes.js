@@ -474,17 +474,14 @@ function seedEpisodes() {
 }
 
 export function createEpisodeManager(dataDir) {
-  const store = createDiskStore(path.join(dataDir, 'episodes.json'), { episodes: seedEpisodes() });
+  const store = createDiskStore(path.join(dataDir, 'episodes.json'), { episodes: [] });
   const state = store.read();
-  if (!Array.isArray(state.episodes) || state.episodes.length === 0) {
-    state.episodes = seedEpisodes();
+  if (!Array.isArray(state.episodes)) {
+    state.episodes = [];
     store.write(state);
   }
 
-  // Non-destructively ensure the 10 Paritta episodes have Master Brain's exact scene_spec + production_status
   let migrated = false;
-  const now = Date.now();
-  const today = new Date().toISOString().slice(0, 10);
 
   for (const ep of state.episodes) {
     if (!ep.production_status) {
@@ -509,126 +506,7 @@ export function createEpisodeManager(dataDir) {
     if (ep.needs_attention === undefined) { ep.needs_attention = false; migrated = true; }
     if (!Array.isArray(ep.production_logs)) { ep.production_logs = []; migrated = true; }
   }
-
-  for (let i = 0; i < PARITTA_SCENE_SPECS.length; i++) {
-    const seed = PARITTA_SCENE_SPECS[i];
-    const existing = state.episodes.find((e) => e.id === seed.id);
-    if (existing) {
-      if (!existing.scene_spec || !existing.scene_spec.place) {
-        existing.scene_spec = { ...seed.scene_spec };
-        migrated = true;
-      }
-      if (!existing.production_status) {
-        existing.production_status = existing.animation?.file ? 'uploaded' : 'pending';
-        migrated = true;
-      }
-      // Single-Sutta Paritta episodes default to 9 Rounds (long watch-hour repeat) until exported
-      if (existing.export?.status !== 'done' && !existing.youtube?.videoId && Number(existing.rounds || 1) === 1 && !existing._roundsUserSet) {
-        existing.rounds = 9;
-        migrated = true;
-      }
-    } else {
-      state.episodes.push({
-        id: seed.id,
-        slotTime: seed.slotTime,
-        scheduleDate: today,
-        burmeseTitle: seed.burmeseTitle,
-        englishSubtitle: seed.englishSubtitle,
-        sayadawName: 'မင်းကွန်းတိပိဋကဓရ ဆရာတော်ဘုရားကြီး',
-        referenceText: '',
-        templateId: 'tpl-kyar-yeik-default',
-        rounds: 9,
-        approved: false,
-        skipped: false,
-        production_status: 'pending',
-        scene_spec: { ...seed.scene_spec },
-        animation: {
-          status: 'pending',
-          file: '',
-          url: '',
-          mediaType: 'video',
-          speed: 1.0,
-          crossfadeSec: 0.5,
-          revisionNotes: [],
-          versions: [],
-        },
-        audio: { status: 'pending', file: '', url: '', duration: 0, trimStart: 0, volume: 1.0 },
-        subtitles: {
-          status: 'pending',
-          segments: [],
-          style: { fontSize: 58, marginV: 74, textColor: '#ffffff', boxEnabled: true, boxOpacity: 0.68 },
-        },
-        thumbnail: { status: 'pending', url: '' },
-        export: { status: 'pending', jobId: '', videoUrl: '', downloadVideoUrl: '', mySrtUrl: '', enSrtUrl: '' },
-        youtube: { status: 'pending', title: '', description: '', tags: '', visibility: 'unlisted', videoId: '', videoUrl: '', studioUrl: '', uploadedAt: null },
-        createdAt: now + 10 + i,
-        updatedAt: now + 10 + i,
-      });
-      migrated = true;
-    }
-  }
-
-  // Non-destructively seed & enrich the 6 Major Full-MP3 Dhamma Episodes (Patthana, Dhammacakka, Mahasamaya, Anattalakkhana, Guntaw Koncha, Sambuddhe)
-  for (let i = 0; i < MAJOR_DHAMMA_SPECS.length; i++) {
-    const seed = MAJOR_DHAMMA_SPECS[i];
-    const existing = state.episodes.find((e) => e.id === seed.id);
-    if (existing) {
-      if (!existing.scene_spec || !existing.scene_spec.place) {
-        existing.scene_spec = { ...seed.scene_spec };
-        migrated = true;
-      }
-    } else {
-      state.episodes.push({
-        id: seed.id,
-        slotTime: seed.slotTime,
-        scheduleDate: today,
-        burmeseTitle: seed.burmeseTitle,
-        englishSubtitle: seed.englishSubtitle,
-        sayadawName: 'မင်းကွန်းတိပိဋကဓရ ဆရာတော်ဘုရားကြီး',
-        referenceText: '',
-        templateId: 'tpl-kyar-yeik-default',
-        rounds: seed.rounds || 1,
-        approved: false,
-        skipped: false,
-        production_status: 'pending',
-        claimed_by: null,
-        claimed_at: null,
-        heartbeat_at: null,
-        queued_at: null,
-        attempt_count: 0,
-        redo_reason: null,
-        animation_id: null,
-        produced_by: null,
-        assigned_to: null,
-        standard_version_at_claim: null,
-        needs_attention: false,
-        production_logs: [],
-        scene_spec: { ...seed.scene_spec },
-        animation: {
-          status: 'pending',
-          file: '',
-          url: '',
-          mediaType: 'video',
-          speed: 1.0,
-          crossfadeSec: 0.5,
-          revisionNotes: [],
-          versions: [],
-        },
-        audio: { status: 'pending', file: '', url: '', duration: 0, trimStart: 0, volume: 1.0 },
-        subtitles: {
-          status: 'pending',
-          segments: [],
-          style: { fontSize: 58, marginV: 74, textColor: '#ffffff', boxEnabled: true, boxOpacity: 0.68 },
-        },
-        thumbnail: { status: 'pending', url: '' },
-        export: { status: 'pending', jobId: '', videoUrl: '', downloadVideoUrl: '', mySrtUrl: '', enSrtUrl: '' },
-        youtube: { status: 'pending', title: '', description: '', tags: '', visibility: 'unlisted', videoId: '', videoUrl: '', studioUrl: '', uploadedAt: null },
-        createdAt: now + 100 + i,
-        updatedAt: now + 100 + i,
-      });
-      migrated = true;
-    }
-  }
+  // Deleted episodes stay deleted (no boot-time auto-reseed so user can keep a clean 1-episode-per-day queue!)
   // One-time safe restore for ep-metta-01 (already public on YouTube; accidental revision at 06:55 UTC knocked status)
   const mettaEp = state.episodes.find((e) => e.id === 'ep-metta-01');
   if (mettaEp) {
@@ -1278,6 +1156,13 @@ export function createEpisodeManager(dataDir) {
     return false;
   }
 
+  function clearAll() {
+    const removed = state.episodes.length;
+    state.episodes = [];
+    save();
+    return removed;
+  }
+
   // Scene Variety / Duplicate Guard: warns if place or (colour + time_of_day) repeats a recent episode
   function checkSceneVariety(spec = null, excludeId = '') {
     if (!spec || typeof spec !== 'object') return { ok: true, warnings: [] };
@@ -1391,6 +1276,7 @@ export function createEpisodeManager(dataDir) {
     create,
     update,
     remove,
+    clearAll,
     claim,
     heartbeat,
     reclaimStaleClaims,

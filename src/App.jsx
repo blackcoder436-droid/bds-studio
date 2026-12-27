@@ -164,6 +164,14 @@ export default function App() {
     });
   };
 
+  const handleClearAllEpisodes = async () => {
+    const r = await fetch('/api/episodes', { method: 'DELETE' });
+    if (r.ok) {
+      setEpisodes([]);
+      setActiveEpisodeId('');
+    }
+  };
+
   const handleSaveTemplate = async (id, patch) => {
     const resp = await fetch(`/api/templates/${id}`, {
       method: 'PUT',
@@ -293,6 +301,7 @@ export default function App() {
           onCreateEpisode={handleCreateEpisode}
           onUpdateEpisode={handleUpdateEpisode}
           onDeleteEpisode={handleDeleteEpisode}
+          onClearAllEpisodes={handleClearAllEpisodes}
           onOpenAnimationReview={(ep) => {
             setActiveEpisodeId(ep.id);
             setView('anim');

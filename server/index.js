@@ -387,6 +387,11 @@ app.put('/api/episodes/:id', (req, res) => {
   res.json({ episode });
 });
 
+app.delete('/api/episodes', (_, res) => {
+  const removed = episodeManager.clearAll();
+  res.json({ ok: true, removed, episodes: [] });
+});
+
 app.delete('/api/episodes/:id', (req, res) => {
   const ok = episodeManager.remove(req.params.id);
   if (!ok) return res.status(404).json({ error: 'Episode not found' });

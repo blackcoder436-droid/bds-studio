@@ -35,6 +35,7 @@ export default function V3ProductionQueue({
   onCreateEpisode,
   onUpdateEpisode,
   onDeleteEpisode,
+  onClearAllEpisodes,
   onOpenAnimationReview,
   onOpenUnifiedEditor,
   onOpenThumbnail,
@@ -261,8 +262,23 @@ export default function V3ProductionQueue({
             <FileText size={12} /> Standard: {productionStandard?.version || 'v6'}
           </button>
           <button className="btn btn-primary btn-xs" onClick={() => setAddOpen((v) => !v)}>
-            <Plus size={13} /> Add Slot
+            <Plus size={13} /> Add Episode
           </button>
+          {episodes.length > 0 && onClearAllEpisodes && (
+            <button
+              className="btn btn-xs btn-danger"
+              onClick={async () => {
+                const ok = window.confirm(
+                  `Queue ထဲက episode (${episodes.length}) ခုလုံး ဖျက်မှာ သေချာလား?\n(Upload လုပ်ထားတဲ့ MP4/MP3 Library နဲ့ 5TB Google Drive Backup တွေ လုံးဝမပျက်ပါ။)`
+                );
+                if (!ok) return;
+                await onClearAllEpisodes();
+              }}
+              title="Clear entire Production Queue to start fresh (1 episode per day)"
+            >
+              <Trash2 size={12} /> Clear All ({episodes.length})
+            </button>
+          )}
           <button className="btn btn-xs" onClick={onRefresh} title="Auto-refreshes every 30s">
             <RefreshCw size={12} /> Sync
           </button>
@@ -681,6 +697,32 @@ export default function V3ProductionQueue({
           );
         })}
       </div>
+
+      {episodes.length === 0 && (
+        <div
+          className="card"
+          style={{
+            marginTop: 14,
+            padding: '32px 20px',
+            textAlign: 'center',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            gap: 10,
+            borderColor: 'rgba(245, 194, 107, 0.35)',
+          }}
+        >
+          <strong className="font-serif-my" style={{ fontSize: 16, color: 'var(--gold)' }}>
+            တစ်နေ့ ၁ ပုဒ် စနစ်တကျ ထုတ်လုပ်ရန် အသင့်ဖြစ်ပါပြီ
+          </strong>
+          <div style={{ fontSize: 12.5, color: 'var(--muted)', maxWidth: 460 }}>
+            Queue ရှင်းလင်းသွားပါပြီ — ဒီနေ့ထုတ်မယ့် တရားတော် ၁ ပုဒ်တည်းကိုပဲ ထည့်ပြီး Animation → MP3 (Verify) → AI SRT → 1080p Export → YouTube အပြီးတင်ပါ။
+          </div>
+          <button className="btn btn-primary" onClick={() => setAddOpen(true)}>
+            <Plus size={14} /> Add Today&apos;s Dhamma Episode
+          </button>
+        </div>
+      )}
     </div>
   );
 }
