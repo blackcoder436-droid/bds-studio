@@ -1934,27 +1934,119 @@ app.post('/api/import/audio-url', async (req, res) => {
       return res.status(400).json({ error: 'Local/private network URLs are blocked.' });
     }
 
-    const resp = await fetch(rawUrl, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36',
-      },
-      redirect: 'follow',
-    });
-    if (!resp.ok) {
-      return res.status(400).json({ error: `Failed to download URL (HTTP ${resp.status})` });
-    }
-    const buf = Buffer.from(await resp.arrayBuffer());
-    if (buf.length < 4096) {
-      return res.status(400).json({ error: 'Downloaded file is too small to be valid MP3 audio.' });
-    }
+    const isYouTubeUrl =
+      host === 'youtu.be' ||
+      host.endsWith('.youtu.be') ||
+      host === 'youtube.com' ||
+      host.endsWith('.youtube.com');
 
-    const urlBase = decodeURIComponent(path.basename(parsed.pathname || 'dhamma.mp3')).replace(/[^a-zA-Z0-9._-\u1000-\u109F]/g, '_');
     const filename = `audio-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.mp3`;
     const fullPath = path.join(UPLOADS_DIR, filename);
-    fs.writeFileSync(fullPath, buf);
+    let displayName = customName;
+    let fileBytes = 0;
+
+    if (isYouTubeUrl) {
+      // Extract real MP3 from YouTube URL using yt-dlp + FFmpeg (never save raw YouTube HTML as .mp3!)
+      const ytDlpCandidates = [
+        path.join(ROOT_DIR, '.venv', 'bin', 'yt-dlp'),
+        '/usr/local/bin/yt-dlp',
+        '/usr/bin/yt-dlp',
+        'yt-dlp',
+      ];
+      const ytDlpBin = ytDlpCandidates.find((p) => p === 'yt-dlp' || fs.existsSync(p)) || 'yt-dlp';
+      const outTemplate = fullPath.replace(/\.mp3$/i, '.%(ext)s');
+      const ytArgs = [
+        '--no-playlist',
+        '-x',
+        '--audio-format', 'mp3',
+        '--audio-quality', '192K',
+        '--ffmpeg-location', ffmpegPath || 'ffmpeg',
+        '-o', outTemplate,
+        rawUrl,
+      ];
+      const cookiesPath = path.join(DATA_DIR, 'youtube_cookies.txt');
+      if (fs.existsSync(cookiesPath)) {
+        ytArgs.unshift('--cookies', cookiesPath);
+      }
+
+      try {
+        await new Promise((resolve, reject) => {
+          const proc = spawn(ytDlpBin, ytArgs, { windowsHide: true });
+          let stderr = '';
+          proc.stderr.on('data', (d) => (stderr += d.toString('utf8')));
+          proc.on('error', (err) => {
+            if (err.code === 'ENOENT') {
+              return reject(
+                new Error(
+                  'VPS မှာ yt-dlp မသွင်းရသေးပါ (pip install -U yt-dlp သို့မဟုတ် MP3 ဖိုင်ကို ကိုယ်တိုင် upload တင်ပါ)။'
+                )
+              );
+            }
+            reject(err);
+          });
+          proc.on('close', (code) => {
+            if (code !== 0) {
+              const cleanErr = stderr.trim().split(/\r?\n/).slice(-3).join(' | ');
+              return reject(
+                new Error(
+                  `YouTube MP3 extraction failed: ${cleanErr || `exit ${code}`}. (YouTube bot/sign-in block ဖြစ်နေရင် ဖုန်း/PC ကနေ MP3 ဒေါင်းပြီး Studio မှာ Upload MP3 နဲ့ တင်ပါ။)`
+                )
+              );
+            }
+            resolve();
+          });
+        });
+      } catch (ytErr) {
+        try { if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath); } catch {}
+        return res.status(400).json({ error: ytErr.message || String(ytErr) });
+      }
+
+      if (!fs.existsSync(fullPath)) {
+        return res.status(400).json({ error: 'yt-dlp finished but MP3 output file was not produced.' });
+      }
+      fileBytes = fs.statSync(fullPath).size;
+      if (!displayName) displayName = `youtube_${parsed.searchParams.get('v') || Date.now()}.mp3`;
+    } else {
+      const resp = await fetch(rawUrl, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36',
+        },
+        redirect: 'follow',
+      });
+      if (!resp.ok) {
+        return res.status(400).json({ error: `Failed to download URL (HTTP ${resp.status})` });
+      }
+      const contentType = String(resp.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('text/html') || contentType.includes('application/xhtml')) {
+        return res.status(400).json({
+          error: 'ဒီ URL က MP3 ဖိုင်မဟုတ်ဘဲ Website HTML page ဖြစ်နေပါတယ်။ Direct .mp3 link (ဥပမာ dhammadownload.com/...mp3) ကို ထည့်ပါ။',
+        });
+      }
+      const buf = Buffer.from(await resp.arrayBuffer());
+      if (buf.length < 4096) {
+        return res.status(400).json({ error: 'Downloaded file is too small to be valid MP3 audio.' });
+      }
+      const headAscii = buf.subarray(0, 64).toString('utf8').trim().toLowerCase();
+      if (headAscii.startsWith('<!doctype') || headAscii.startsWith('<html')) {
+        return res.status(400).json({
+          error: 'ဒေါင်းလိုက်တဲ့ဖိုင်က HTML webpage ဖြစ်နေပါတယ် (valid MP3 မဟုတ်ပါ)။',
+        });
+      }
+
+      const urlBase = decodeURIComponent(path.basename(parsed.pathname || 'dhamma.mp3')).replace(/[^a-zA-Z0-9._-\u1000-\u109F]/g, '_');
+      fs.writeFileSync(fullPath, buf);
+      fileBytes = buf.length;
+      if (!displayName) displayName = urlBase || filename;
+    }
 
     const duration = Number(((await probeDuration(fullPath)) || 0).toFixed(2));
-    const displayName = customName || urlBase || filename;
+    if (duration <= 0) {
+      try { fs.unlinkSync(fullPath); } catch {}
+      return res.status(400).json({
+        error: 'ဒေါင်းလိုက်တဲ့ဖိုင်က ဖွင့်လို့ရတဲ့ MP3/Audio ဖိုင်မဟုတ်ပါ (duration = 0s)။ ဖိုင်ကို ဖျက်လိုက်ပါပြီ။',
+      });
+    }
+
     libraryMeta[filename] = {
       originalName: displayName,
       sourceUrl: rawUrl,
@@ -2038,7 +2130,7 @@ app.post('/api/import/audio-url', async (req, res) => {
       url: `/uploads/${filename}`,
       name: displayName,
       duration,
-      bytes: buf.length,
+      bytes: fileBytes,
       warnings: durationWarnings,
       verify: verifyResult,
       driveBackup,
