@@ -98,8 +98,9 @@ export function createGoogleDriveManager(dataDir, youtubeManager) {
     return uploadFileResumable(accessToken, filePath, finalName, 'audio/mpeg', folderId);
   }
 
-  async function uploadFileResumable(accessToken, filePath, targetName, mimeType, parentId) {
+  async function uploadFileResumable(accessToken, filePath, targetName, mimeType, parentId, onChunkProgress = null) {
     const stat = fs.statSync(filePath);
+    const totalBytes = stat.size;
     const initResp = await fetch(
       'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,webViewLink',
       {
@@ -108,7 +109,7 @@ export function createGoogleDriveManager(dataDir, youtubeManager) {
           Authorization: `Bearer ${accessToken}`,
           'Content-Type': 'application/json; charset=UTF-8',
           'X-Upload-Content-Type': mimeType,
-          'X-Upload-Content-Length': String(stat.size),
+          'X-Upload-Content-Length': String(totalBytes),
         },
         body: JSON.stringify({
           name: targetName,
@@ -123,25 +124,72 @@ export function createGoogleDriveManager(dataDir, youtubeManager) {
     const uploadUrl = initResp.headers.get('location');
     if (!uploadUrl) throw new Error('Google Drive did not return resumable upload URL');
 
-    const buf = fs.readFileSync(filePath);
-    const putResp = await fetch(uploadUrl, {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': mimeType,
-        'Content-Length': String(stat.size),
-      },
-      body: buf,
-    });
-    const json = await putResp.json();
-    if (!putResp.ok || !json.id) {
-      throw new Error(`Drive file upload failed (${putResp.status}): ${JSON.stringify(json).slice(0, 260)}`);
+    // Chunked 16MB streaming upload — constant ~16MB RAM even for 2GB+ videos!
+    const CHUNK_SIZE = 16 * 1024 * 1024;
+    const fd = fs.openSync(filePath, 'r');
+    const chunkBuf = Buffer.allocUnsafe(Math.min(CHUNK_SIZE, Math.max(1, totalBytes)));
+    let offset = 0;
+    let json = null;
+
+    try {
+      while (offset < totalBytes) {
+        const len = Math.min(CHUNK_SIZE, totalBytes - offset);
+        const bytesRead = fs.readSync(fd, chunkBuf, 0, len, offset);
+        if (bytesRead <= 0) break;
+        const slice = bytesRead === chunkBuf.length ? chunkBuf : chunkBuf.subarray(0, bytesRead);
+        const rangeEnd = offset + bytesRead - 1;
+
+        let putResp = null;
+        for (let attempt = 1; attempt <= 4; attempt++) {
+          putResp = await fetch(uploadUrl, {
+            method: 'PUT',
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              'Content-Type': mimeType,
+              'Content-Length': String(bytesRead),
+              'Content-Range': `bytes ${offset}-${rangeEnd}/${totalBytes}`,
+            },
+            body: slice,
+          });
+          if (putResp.status === 308 || putResp.ok) break;
+          if (attempt < 4 && (putResp.status >= 500 || putResp.status === 429)) {
+            await new Promise((r) => setTimeout(r, 1500 * attempt));
+            continue;
+          }
+          const errTxt = await putResp.text().catch(() => '');
+          throw new Error(`Drive chunk upload failed (${putResp.status}): ${errTxt.slice(0, 260)}`);
+        }
+
+        if (putResp.status === 308) {
+          const rangeHeader = putResp.headers.get('range');
+          if (rangeHeader) {
+            const m = rangeHeader.match(/bytes=0-(\d+)/i);
+            offset = m ? Number(m[1]) + 1 : rangeEnd + 1;
+          } else {
+            offset = rangeEnd + 1;
+          }
+          if (onChunkProgress) onChunkProgress(offset, totalBytes);
+        } else if (putResp.ok) {
+          json = await putResp.json();
+          offset = totalBytes;
+          if (onChunkProgress) onChunkProgress(totalBytes, totalBytes);
+        } else {
+          const errTxt = await putResp.text().catch(() => '');
+          throw new Error(`Drive file upload failed (${putResp.status}): ${errTxt.slice(0, 260)}`);
+        }
+      }
+    } finally {
+      try { fs.closeSync(fd); } catch {}
+    }
+
+    if (!json || !json.id) {
+      throw new Error('Drive file upload finished without file ID');
     }
     return {
       id: json.id,
       name: json.name || targetName,
       url: json.webViewLink || `https://drive.google.com/file/d/${json.id}/view`,
-      bytes: stat.size,
+      bytes: totalBytes,
       uploadedAt: new Date().toISOString(),
     };
   }
@@ -180,8 +228,19 @@ export function createGoogleDriveManager(dataDir, youtubeManager) {
     if (videoPath && fs.existsSync(videoPath)) {
       const vName = `final_${path.basename(videoPath)}`;
       if (result.video?.name !== vName) {
-        onProgress(30, `Uploading Final MP4 (${(fs.statSync(videoPath).size / 1048576).toFixed(1)} MB)...`);
-        result.video = await uploadFileResumable(accessToken, videoPath, vName, 'video/mp4', episodeFolderId);
+        const vTotalMB = (fs.statSync(videoPath).size / 1048576).toFixed(1);
+        onProgress(15, `Uploading Final MP4 (0.0 / ${vTotalMB} MB) to 5TB Drive...`);
+        result.video = await uploadFileResumable(
+          accessToken,
+          videoPath,
+          vName,
+          'video/mp4',
+          episodeFolderId,
+          (sent, total) => {
+            const pct = Math.min(58, 15 + Math.round((sent / Math.max(1, total)) * 43));
+            onProgress(pct, `Uploading Final MP4 (${(sent / 1048576).toFixed(1)} / ${vTotalMB} MB) to 5TB Drive...`);
+          }
+        );
       }
     }
 

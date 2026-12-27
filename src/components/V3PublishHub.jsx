@@ -62,7 +62,12 @@ function buildAutoYouTubeMetadata(ep) {
   const burmeseRounds = toBurmeseDigits(rounds);
   const roundsTitleMy = rounds > 1 ? ` (${burmeseRounds}) ကြိမ် ရွတ်ဖတ်ပူဇော်ခြင်း` : ' ပါဠိတော်';
   const roundsTitleEn = rounds > 1 ? ` (${rounds} ROUNDS)` : '';
-  const title = `${titleMy}${roundsTitleMy} (မြန်မာစာတန်းထိုး) | ${sayadaw} | ${titleEn}${roundsTitleEn}`;
+  let title = `${titleMy}${roundsTitleMy} (မြန်မာစာတန်းထိုး) | ${sayadaw} | ${titleEn}${roundsTitleEn}`;
+  if (title.length > 100) {
+    // Clean YouTube <=100 char fit without cutting mid-word!
+    const shortTitle = `${titleMy}${rounds > 1 ? ` (${burmeseRounds}) ကြိမ်` : ''} (မြန်မာစာတန်းထိုး) | ${sayadaw} | ${titleEn}`;
+    title = shortTitle.length <= 100 ? shortTitle : `${titleMy}${rounds > 1 ? ` (${burmeseRounds}) ကြိမ်` : ''} (မြန်မာစာတန်းထိုး) | ${titleEn}`.slice(0, 100);
+  }
   const description = [
     `🙏 ${titleMy}${roundsTitleMy} — ${sayadaw} ရွတ်ဖတ်ပူဇော်တော်မူအပ်သော တရားတော် (မြန်မာစာတန်းထိုးအပြည့်အစုံ)။`,
     '',

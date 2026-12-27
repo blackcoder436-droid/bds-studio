@@ -298,21 +298,85 @@ export function createYouTubeManager(dataDir) {
     const uploadUrl = initResp.headers.get('location');
     if (!uploadUrl) throw new Error('YouTube did not return a resumable upload URL.');
 
-    onProgress(35, `Uploading MP4 (${(stat.size / 1024 / 1024).toFixed(1)} MB) to YouTube...`);
-    const videoBuffer = fs.readFileSync(videoPath);
-    const putResp = await fetch(uploadUrl, {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'video/mp4',
-        'Content-Length': String(stat.size),
-      },
-      body: videoBuffer,
-    });
+    // Official Google Chunked Resumable Upload (16MB chunks = 64 * 256KB):
+    // Uses constant ~16MB RAM even for 2GB-10GB videos (never fs.readFileSync OOM / 35% stall!)
+    const totalBytes = stat.size;
+    const totalMB = (totalBytes / 1048576).toFixed(1);
+    const CHUNK_SIZE = 16 * 1024 * 1024; // 16 MB (exact multiple of 256 KB)
+    const fd = fs.openSync(videoPath, 'r');
+    const chunkBuf = Buffer.allocUnsafe(Math.min(CHUNK_SIZE, Math.max(1, totalBytes)));
+    let offset = 0;
+    let videoJson = null;
 
-    const videoJson = await putResp.json();
-    if (!putResp.ok || !videoJson.id) {
-      throw new Error(`YouTube video upload failed (${putResp.status}): ${JSON.stringify(videoJson).slice(0, 300)}`);
+    try {
+      onProgress(15, `Uploading MP4 (0.0 / ${totalMB} MB) to YouTube...`);
+      while (offset < totalBytes) {
+        const len = Math.min(CHUNK_SIZE, totalBytes - offset);
+        const bytesRead = fs.readSync(fd, chunkBuf, 0, len, offset);
+        if (bytesRead <= 0) break;
+        const slice = bytesRead === chunkBuf.length ? chunkBuf : chunkBuf.subarray(0, bytesRead);
+        const rangeEnd = offset + bytesRead - 1;
+
+        let putResp = null;
+        let lastErr = null;
+        for (let attempt = 1; attempt <= 4; attempt++) {
+          try {
+            putResp = await fetch(uploadUrl, {
+              method: 'PUT',
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                'Content-Type': 'video/mp4',
+                'Content-Length': String(bytesRead),
+                'Content-Range': `bytes ${offset}-${rangeEnd}/${totalBytes}`,
+              },
+              body: slice,
+            });
+            if (putResp.status === 308 || putResp.ok) break;
+            if (putResp.status >= 500 || putResp.status === 429) {
+              lastErr = new Error(`HTTP ${putResp.status}`);
+              await new Promise((r) => setTimeout(r, 1500 * attempt));
+              continue;
+            }
+            const errTxt = await putResp.text().catch(() => '');
+            throw new Error(`YouTube chunk upload failed (${putResp.status}): ${errTxt.slice(0, 300)}`);
+          } catch (e) {
+            lastErr = e;
+            if (attempt < 4 && !/chunk upload failed \(4\d\d\)/i.test(e.message || '')) {
+              await new Promise((r) => setTimeout(r, 1500 * attempt));
+              continue;
+            }
+            throw e;
+          }
+        }
+
+        if (!putResp) throw lastErr || new Error('YouTube chunk upload failed (no response).');
+
+        if (putResp.status === 308) {
+          const rangeHeader = putResp.headers.get('range');
+          if (rangeHeader) {
+            const m = rangeHeader.match(/bytes=0-(\d+)/i);
+            offset = m ? Number(m[1]) + 1 : rangeEnd + 1;
+          } else {
+            offset = rangeEnd + 1;
+          }
+          const uploadedMB = (offset / 1048576).toFixed(1);
+          const pct = Math.min(75, 15 + Math.round((offset / totalBytes) * 60));
+          onProgress(pct, `Uploading MP4 (${uploadedMB} / ${totalMB} MB) to YouTube...`);
+        } else if (putResp.ok) {
+          videoJson = await putResp.json();
+          offset = totalBytes;
+          onProgress(76, `MP4 Uploaded (${totalMB} MB) — finalizing...`);
+        } else {
+          const errTxt = await putResp.text().catch(() => '');
+          throw new Error(`YouTube video upload failed (${putResp.status}): ${errTxt.slice(0, 300)}`);
+        }
+      }
+    } finally {
+      try { fs.closeSync(fd); } catch {}
+    }
+
+    if (!videoJson || !videoJson.id) {
+      throw new Error(`YouTube video upload finished without returning video ID.`);
     }
 
     const videoId = videoJson.id;
