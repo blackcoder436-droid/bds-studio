@@ -260,6 +260,10 @@ export function proofreadPaliDictionary(segments = []) {
   };
 }
 
+export function getCanonicalPaliVocabulary(limit = 350) {
+  return [...CANONICAL_PALI_TOKENS].filter((t) => t.length >= 2).slice(0, limit);
+}
+
 export function formatProofreadReportText(firstArg, secondArg, thirdArg = []) {
   // Support both formatProofreadReportText(dictReport, { title, foreignCount, foreignCues })
   // and formatProofreadReportText(episodeTitle, dictReport, foreignCues)

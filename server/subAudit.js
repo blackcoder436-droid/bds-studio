@@ -1,7 +1,7 @@
 import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
-import { parseSrtOrJsonSegments } from './aiSrt.js';
+import { parseSrtOrJsonSegments, callGeminiTranscribeWordTimestamps } from './aiSrt.js';
 import {
   countForeignChars,
   transliterateForeignPaliToMyanmar,
@@ -269,19 +269,23 @@ export async function auditAndFixSubtitles({
       return seg;
     });
 
-    // Pass 1: Snap start/end to real vocal boundaries (+/-0.75s) & trim leading/trailing dead silence
+    // Pass 1: Snap start/end to real vocal boundaries (tiny +/-0.18s for word-aligned tr-* cues; +/-0.75s for legacy LLM cues)
     const snapped = [];
     for (const seg of working) {
-      let st = snapTimestamp(seg.start, vocalStarts, 0.75);
-      let en = snapTimestamp(seg.end, vocalEnds, 0.75);
+      const isWordAligned = String(seg.id || '').startsWith('tr-');
+      const snapTol = isWordAligned ? 0.18 : 0.75;
+      let st = snapTimestamp(seg.start, vocalStarts, snapTol);
+      let en = snapTimestamp(seg.end, vocalEnds, snapTol);
 
       // If segment starts inside silence and real speech begins shortly inside it, tighten start
-      const overlappingSpeeches = speeches.filter((sp) => sp.end > st + 0.08 && sp.start < en - 0.08);
-      if (overlappingSpeeches.length > 0) {
-        const firstSpStart = overlappingSpeeches[0].start;
-        const lastSpEnd = overlappingSpeeches[overlappingSpeeches.length - 1].end;
-        if (firstSpStart > st + 0.25 && firstSpStart < en - 0.4) st = firstSpStart;
-        if (lastSpEnd < en - 0.25 && lastSpEnd > st + 0.4) en = lastSpEnd;
+      if (!isWordAligned) {
+        const overlappingSpeeches = speeches.filter((sp) => sp.end > st + 0.08 && sp.start < en - 0.08);
+        if (overlappingSpeeches.length > 0) {
+          const firstSpStart = overlappingSpeeches[0].start;
+          const lastSpEnd = overlappingSpeeches[overlappingSpeeches.length - 1].end;
+          if (firstSpStart > st + 0.25 && firstSpStart < en - 0.4) st = firstSpStart;
+          if (lastSpEnd < en - 0.25 && lastSpEnd > st + 0.4) en = lastSpEnd;
+        }
       }
 
       if (en <= st + 0.35) {
@@ -732,16 +736,19 @@ export async function cleanAndProofreadPaliSubtitles({
 export async function fillMissingSpeechGapsWithAi({
   audioPath,
   existingSegments,
+  segments,
   gaps,
   apiKey,
   title = '',
   runFfmpeg,
   ffmpegBin = 'ffmpeg',
   tempDir,
+  onProgress,
 }) {
+  const baseSegments = Array.isArray(existingSegments) ? existingSegments : (Array.isArray(segments) ? segments : []);
   if (!apiKey) throw new Error('Gemini API key required to fill missing speech gaps.');
   if (!Array.isArray(gaps) || !gaps.length) {
-    return { addedCount: 0, segments: existingSegments };
+    return { addedCount: 0, segments: baseSegments };
   }
 
   const workDir = path.join(tempDir, `fillgaps-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
@@ -752,6 +759,7 @@ export async function fillMissingSpeechGapsWithAi({
     const models = ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-flash-latest'];
     for (let i = 0; i < gaps.length; i++) {
       const g = gaps[i];
+      onProgress?.(Math.round(((i + 1) / gaps.length) * 90), `Filling gap ${i + 1}/${gaps.length} (${g.start}s–${g.end}s)...`);
       const clipStart = Math.max(0, Number(g.start) - 0.25);
       const clipDur = Math.min(120, Math.max(1, Number(g.end) - clipStart + 0.25));
       const clipPath = path.join(workDir, `gap_${i}.mp3`);
@@ -777,34 +785,52 @@ export async function fillMissingSpeechGapsWithAi({
       ]);
 
       const audioBase64 = fs.readFileSync(clipPath).toString('base64');
-      const prompt = [
-        `Listen carefully to this short Myanmar/Pali Buddhist chanting clip (${title || 'Dhamma Chanting'}, ${clipDur.toFixed(1)}s) and transcribe EVERY spoken/chanted line with exact timestamps relative to 0.0s of this clip.`,
-        'Rules: clean Myanmar Unicode, 1.5s–5.5s per cue, <= 45 Myanmar chars per line.',
-        'Return ONLY a valid JSON array: [{"start": 0.4, "end": 3.8, "text": "..."}]',
-      ].join('\n');
 
-      for (const model of models) {
-        const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-          body: JSON.stringify({
-            contents: [{ parts: [{ inline_data: { mime_type: 'audio/mp3', data: audioBase64 } }, { text: prompt }] }],
-            generationConfig: { temperature: 0.1, maxOutputTokens: 4096 },
-          }),
+      // Try dedicated word-timestamp Gemini Transcribe 1 first!
+      let filled = false;
+      try {
+        const tr = await callGeminiTranscribeWordTimestamps({
+          apiKey,
+          audioBase64,
+          offsetSec: clipStart,
+          maxChunkDur: clipDur,
         });
-        const data = await resp.json().catch(() => ({}));
-        if (!resp.ok) continue;
-        const text = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('\n').trim();
-        if (!text) continue;
-        const parsed = parseSrtOrJsonSegments(text, clipStart, clipDur);
-        if (parsed.length) {
-          added.push(...parsed);
-          break;
+        if (tr.segments.length) {
+          added.push(...tr.segments);
+          filled = true;
+        }
+      } catch {}
+
+      if (!filled) {
+        const prompt = [
+          `Listen carefully to this short Myanmar/Pali Buddhist chanting clip (${title || 'Dhamma Chanting'}, ${clipDur.toFixed(1)}s) and transcribe EVERY spoken/chanted line with exact timestamps relative to 0.0s of this clip.`,
+          'Rules: clean Myanmar Unicode, 1.5s–5.5s per cue, <= 45 Myanmar chars per line.',
+          'Return ONLY a valid JSON array: [{"start": 0.4, "end": 3.8, "text": "..."}]',
+        ].join('\n');
+
+        for (const model of models) {
+          const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+            body: JSON.stringify({
+              contents: [{ parts: [{ inline_data: { mime_type: 'audio/mp3', data: audioBase64 } }, { text: prompt }] }],
+              generationConfig: { temperature: 0.1, maxOutputTokens: 4096 },
+            }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) continue;
+          const text = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('\n').trim();
+          if (!text) continue;
+          const parsed = parseSrtOrJsonSegments(text, clipStart, clipDur);
+          if (parsed.length) {
+            added.push(...parsed);
+            break;
+          }
         }
       }
     }
 
-    const combined = [...existingSegments, ...added].sort((a, b) => a.start - b.start);
+    const combined = [...baseSegments, ...added].sort((a, b) => a.start - b.start);
     // Clean overlaps
     const mono = [];
     for (const s of combined) {

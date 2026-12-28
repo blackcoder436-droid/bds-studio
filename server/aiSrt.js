@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
+import { getCanonicalPaliVocabulary } from './paliDict.js';
 
 /**
  * Parse either a JSON array `[{"start": 1.2, "end": 4.5, "text": "..."}]`
@@ -187,6 +188,204 @@ export async function splitAudioIntoChunks({
   return { totalDur, chunkMinutes, chunks };
 }
 
+function parseOffsetSec(val) {
+  if (typeof val === 'number' && Number.isFinite(val)) return Math.max(0, val);
+  const s = String(val || '').trim();
+  if (!s) return 0;
+  const m = s.match(/^([0-9]+(?:\.[0-9]+)?)s?$/i);
+  if (m) return Math.max(0, Number(m[1]));
+  return parseFlexibleTime(s);
+}
+
+/**
+ * Group acoustic word-level timestamps into crisp, readable Myanmar/Pali subtitle cues
+ * (1.2s–5.2s, <=42 chars, natural >=0.42s pause breaks, ZERO overlaps, ZERO timestamp guessing!).
+ */
+export function groupWordsToSubtitleSegments(words, offsetSec = 0, maxChunkDur = 0) {
+  const off = Number(offsetSec) || 0;
+  const cleanWords = (words || [])
+    .map((w) => {
+      const txt = String(w.text || '').replace(/\s+/g, ' ').trim();
+      let st = Number(w.start);
+      let en = Number(w.end);
+      if (!Number.isFinite(st)) st = 0;
+      if (!Number.isFinite(en) || en <= st) en = st + 0.15;
+      if (maxChunkDur > 0) {
+        st = Math.min(st, maxChunkDur);
+        en = Math.min(en, maxChunkDur + 0.25);
+      }
+      return { text: txt, start: st, end: en };
+    })
+    .filter((w) => w.text && w.end > w.start);
+
+  if (!cleanWords.length) return [];
+
+  const cues = [];
+  let bufWords = [];
+  let bufText = '';
+  let bufStart = 0;
+  let bufEnd = 0;
+
+  const flush = () => {
+    if (!bufWords.length) return;
+    const text = bufText.replace(/\s+([။၊,.!?])/g, '$1').replace(/\s+/g, ' ').trim();
+    if (text && bufEnd > bufStart + 0.08) {
+      cues.push({
+        id: `tr-${Date.now()}-${Math.round(off)}-${cues.length}`,
+        start: Number((bufStart + off).toFixed(2)),
+        end: Number((bufEnd + off).toFixed(2)),
+        pali: text,
+        en: '',
+      });
+    }
+    bufWords = [];
+    bufText = '';
+    bufStart = 0;
+    bufEnd = 0;
+  };
+
+  for (let i = 0; i < cleanWords.length; i++) {
+    const w = cleanWords[i];
+    if (!bufWords.length) {
+      bufWords = [w];
+      bufText = w.text;
+      bufStart = w.start;
+      bufEnd = w.end;
+      continue;
+    }
+
+    const gapFromPrev = w.start - bufEnd;
+    const candidateText = /^[။၊,.!?]/.test(w.text) ? `${bufText}${w.text}` : `${bufText} ${w.text}`;
+    const candidateDur = w.end - bufStart;
+    const prevEndedClause = /[။၊]$/.test(bufText);
+
+    const shouldBreak =
+      gapFromPrev >= 0.42 ||
+      candidateDur > 4.8 ||
+      candidateText.length > 42 ||
+      (prevEndedClause && bufText.length >= 16);
+
+    if (shouldBreak) {
+      flush();
+      bufWords = [w];
+      bufText = w.text;
+      bufStart = w.start;
+      bufEnd = w.end;
+    } else {
+      bufWords.push(w);
+      bufText = candidateText;
+      bufEnd = Math.max(bufEnd, w.end);
+    }
+  }
+  flush();
+
+  // Guarantee strict non-overlap
+  for (let i = 1; i < cues.length; i++) {
+    if (cues[i].start < cues[i - 1].end) {
+      cues[i - 1].end = Number(Math.max(cues[i - 1].start + 0.15, cues[i].start).toFixed(2));
+    }
+  }
+  return cues;
+}
+
+/**
+ * Dedicated Speech-to-Text Engine: Gemini Transcribe 1 (`gemini-transcribe-1` / `gemini-3.5-transcribe`)
+ * on `v1beta/interactions` with TRUE acoustic word-level timestamps (`timestamp_granularities: ["word"]`)
+ * + canonical Theravada Pali custom vocabulary biasing!
+ * Eliminates LLM timestamp guessing/drift permanently.
+ */
+export async function callGeminiTranscribeWordTimestamps({
+  apiKey,
+  audioBase64,
+  offsetSec = 0,
+  maxChunkDur = 0,
+  customVocabulary = null,
+  models = ['gemini-transcribe-1', 'gemini-3.5-transcribe'],
+}) {
+  const vocab = Array.isArray(customVocabulary) && customVocabulary.length
+    ? customVocabulary.slice(0, 500)
+    : getCanonicalPaliVocabulary(350);
+
+  let lastErr = null;
+  for (const model of models) {
+    try {
+      const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify({
+          model,
+          input: [
+            {
+              type: 'audio',
+              data: audioBase64,
+              mime_type: 'audio/mp3',
+            },
+          ],
+          generation_config: {
+            transcription_config: {
+              mode: {
+                type: 'verbatim',
+                timestamp_granularities: ['word'],
+              },
+              language_codes: ['my-MM'],
+              custom_vocabulary: vocab,
+            },
+          },
+        }),
+      });
+
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        const msg = data?.error?.message || `HTTP ${resp.status}`;
+        lastErr = new Error(`${model}: ${msg}`);
+        if (resp.status === 404 || resp.status === 429 || resp.status >= 500) {
+          await new Promise((r) => setTimeout(r, 1200));
+          continue;
+        }
+        continue;
+      }
+
+      // Extract word_info annotations from steps[].content[] (handles both `text` and UTF-8 byte `start_index`/`end_index`)
+      const words = [];
+      for (const step of data.steps || []) {
+        if (step.type && step.type !== 'model_output') continue;
+        for (const content of step.content || []) {
+          const fullText = String(content.text || '');
+          const utf8Buf = fullText ? Buffer.from(fullText, 'utf8') : null;
+          for (const ann of content.annotations || []) {
+            if (ann.type !== 'word_info') continue;
+            let wText = String(ann.text || ann.word || '').trim();
+            if (!wText && utf8Buf && Number.isInteger(ann.start_index) && Number.isInteger(ann.end_index) && ann.end_index > ann.start_index) {
+              wText = utf8Buf.subarray(ann.start_index, ann.end_index).toString('utf8').trim();
+            }
+            if (!wText) continue;
+            if (ann.start_offset === undefined && ann.end_offset === undefined) continue;
+            const st = parseOffsetSec(ann.start_offset);
+            const en = parseOffsetSec(ann.end_offset);
+            if (en > st) {
+              words.push({ text: wText, start: st, end: en });
+            }
+          }
+        }
+      }
+
+      if (words.length > 0) {
+        const segments = groupWordsToSubtitleSegments(words, offsetSec, maxChunkDur);
+        if (segments.length > 0) {
+          return { model, wordCount: words.length, segments, isWordAligned: true };
+        }
+      }
+      lastErr = new Error(`${model} returned 0 word_info timestamps.`);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error('Gemini Transcribe models unavailable');
+}
+
 async function callGeminiAudioSrt({
   apiKey,
   audioBase64,
@@ -336,64 +535,96 @@ export async function generateAiSrtForAudio({
     }, 25000);
 
     try {
+      const paliVocab = getCanonicalPaliVocabulary(350);
+      let transcribeSupported = true;
+
       for (let i = 0; i < chunks.length; i++) {
         const ch = chunks[i];
         curPct = 10 + Math.round((i / chunks.length) * 84);
-        curStage = `AI Transcribing ${ch.label} (${chunks.length > 1 ? `${i + 1}/${chunks.length}` : 'Full'})...`;
+        curStage = `Word-Aligned ASR ${ch.label} (${chunks.length > 1 ? `${i + 1}/${chunks.length}` : 'Full'})...`;
         onProgress?.(curPct, curStage);
 
         const audioBase64 = fs.readFileSync(ch.filePath).toString('base64');
-        const refHint =
-          referenceText && chunks.length === 1
-            ? `\n\nReference Sutta text (use exact spelling from this text where it matches what is chanted):\n${referenceText.slice(0, 6000)}`
-            : title
-              ? `\n\nContext: This is Myanmar/Pali Buddhist chanting (${title}).`
-              : '';
 
-        const prompt = [
-          'Listen carefully to this short Myanmar/Pali Buddhist chanting clip and generate EVERY spoken/chanted line with EXACT acoustic timestamps.',
-          'Strict Rules:',
-          '- Transcribe EVERY SINGLE line chanted from 0.0s to ' + ch.durationSec.toFixed(1) + 's. Do NOT skip or summarize any lines.',
-          '- STRICTLY Myanmar Unicode script ONLY (U+1000–U+109F). NEVER output Thai (e.g. อัต), Sinhala, Devanagari, Khmer, or Latin characters!',
-          '- Use accurate canonical Theravada Pali/Burmese spelling (e.g. အတ္တသမ္မာပဏိဓိ, နမော တဿ, သမ္မာသမ္ဗုဒ္ဓဿ).',
-          '- Keep EVERY cue short: 1.5s to 5.5s, strictly <= 42 Myanmar characters per cue (1-2 short lines MAX, NEVER combine multiple verses into one cue).',
-          '- Timestamps MUST be exact seconds relative to THIS clip start (0.0 to ' + ch.durationSec.toFixed(1) + ').',
-          '- Return ONLY a valid JSON array with no markdown:',
-          '[{"start": 1.2, "end": 4.4, "text": "နမော တဿ ဘဂဝတော အရဟတော သမ္မာသမ္ဗုဒ္ဓဿ"}]',
-          refHint,
-        ].join('\n');
-
-        // Up to 2 automatic retries per chunk if chunk returns 0 cues or leaves >12s un-subtitled gap inside the chunk!
+        // PRIMARY ENGINE: Dedicated Gemini Transcribe 1 with TRUE acoustic word-level timestamps (ZERO drift!)
         let bestChunkSegs = [];
-        for (let attempt = 0; attempt <= 2; attempt++) {
-          if (attempt > 0) {
-            curStage = `Retrying missing chunk ${ch.label} (retry ${attempt}/2)...`;
-            onProgress?.(curPct, curStage);
-            await new Promise((r) => setTimeout(r, 1500));
+        let gotWordAligned = false;
+        if (transcribeSupported) {
+          for (let tAttempt = 0; tAttempt <= 1; tAttempt++) {
+            try {
+              const trRes = await callGeminiTranscribeWordTimestamps({
+                apiKey,
+                audioBase64,
+                offsetSec: ch.startSec,
+                maxChunkDur: ch.durationSec,
+                customVocabulary: paliVocab,
+              });
+              modelUsed = trRes.model;
+              bestChunkSegs = trRes.segments.map((s) => ({ ...s, _wordAligned: true }));
+              gotWordAligned = bestChunkSegs.length > 0;
+              if (gotWordAligned) break;
+            } catch (trErr) {
+              const msg = String(trErr?.message || '');
+              // If account/key returns 404/403/400 unsupported on chunk 1, stop retrying transcribe on remaining chunks
+              if (i === 0 && tAttempt === 1 && /404|403|not found|not supported|INVALID_ARGUMENT/i.test(msg)) {
+                transcribeSupported = false;
+              }
+              if (tAttempt === 0) await new Promise((r) => setTimeout(r, 1200));
+            }
           }
-          try {
-            const rotatedModels =
-              attempt === 0
-                ? ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-flash-latest']
-                : attempt === 1
-                  ? ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-flash-latest']
-                  : ['gemini-flash-latest', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
-            const res = await callGeminiAudioSrt({ apiKey, audioBase64, prompt, models: rotatedModels });
-            modelUsed = res.model;
-            const segs = parseSrtOrJsonSegments(res.text, ch.startSec, ch.durationSec);
-            if (segs.length > bestChunkSegs.length) bestChunkSegs = segs;
+        }
 
-            // Check chunk internal coverage: span must not leave >14s silent hole if chunk >= 25s
-            const coveredSpan = segs.reduce((acc, s) => acc + Math.max(0, s.end - s.start), 0);
-            const hasInternalGapGt12 = segs.some((s, idx) => idx > 0 && s.start - segs[idx - 1].end > 12.0);
-            const looksComplete =
-              segs.length > 0 &&
-              !hasInternalGapGt12 &&
-              (ch.durationSec < 25 || coveredSpan >= ch.durationSec * 0.45);
-            if (looksComplete) break;
-          } catch (chunkErr) {
-            if (attempt === 2) {
-              failedChunks.push({ label: ch.label, start: ch.startSec, end: ch.endSec, error: chunkErr.message });
+        // FALLBACK ENGINE: Gemini 3.5 Flash in tight 45s sub-slices (only if Transcribe 1 is unavailable)
+        if (!gotWordAligned) {
+          const refHint =
+            referenceText && chunks.length === 1
+              ? `\n\nReference Sutta text (use exact spelling from this text where it matches what is chanted):\n${referenceText.slice(0, 6000)}`
+              : title
+                ? `\n\nContext: This is Myanmar/Pali Buddhist chanting (${title}).`
+                : '';
+
+          const prompt = [
+            'Listen carefully to this short Myanmar/Pali Buddhist chanting clip and generate EVERY spoken/chanted line with EXACT acoustic timestamps.',
+            'Strict Rules:',
+            '- Transcribe EVERY SINGLE line chanted from 0.0s to ' + ch.durationSec.toFixed(1) + 's. Do NOT skip or summarize any lines.',
+            '- STRICTLY Myanmar Unicode script ONLY (U+1000–U+109F). NEVER output Thai (e.g. อัต), Sinhala, Devanagari, Khmer, or Latin characters!',
+            '- Use accurate canonical Theravada Pali/Burmese spelling (e.g. အတ္တသမ္မာပဏိဓိ, နမော တဿ, သမ္မာသမ္ဗုဒ္ဓဿ).',
+            '- Keep EVERY cue short: 1.5s to 5.5s, strictly <= 42 Myanmar characters per cue (1-2 short lines MAX, NEVER combine multiple verses into one cue).',
+            '- Timestamps MUST be exact seconds relative to THIS clip start (0.0 to ' + ch.durationSec.toFixed(1) + ').',
+            '- Return ONLY a valid JSON array with no markdown:',
+            '[{"start": 1.2, "end": 4.4, "text": "နမော တဿ ဘဂဝတော အရဟတော သမ္မာသမ္ဗုဒ္ဓဿ"}]',
+            refHint,
+          ].join('\n');
+
+          for (let attempt = 0; attempt <= 2; attempt++) {
+            if (attempt > 0) {
+              curStage = `Retrying missing chunk ${ch.label} (retry ${attempt}/2)...`;
+              onProgress?.(curPct, curStage);
+              await new Promise((r) => setTimeout(r, 1500));
+            }
+            try {
+              const rotatedModels =
+                attempt === 0
+                  ? ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-flash-latest']
+                  : attempt === 1
+                    ? ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-flash-latest']
+                    : ['gemini-flash-latest', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
+              const res = await callGeminiAudioSrt({ apiKey, audioBase64, prompt, models: rotatedModels });
+              modelUsed = res.model;
+              const segs = parseSrtOrJsonSegments(res.text, ch.startSec, ch.durationSec);
+              if (segs.length > bestChunkSegs.length) bestChunkSegs = segs;
+
+              const coveredSpan = segs.reduce((acc, s) => acc + Math.max(0, s.end - s.start), 0);
+              const hasInternalGapGt12 = segs.some((s, idx) => idx > 0 && s.start - segs[idx - 1].end > 12.0);
+              const looksComplete =
+                segs.length > 0 &&
+                !hasInternalGapGt12 &&
+                (ch.durationSec < 25 || coveredSpan >= ch.durationSec * 0.45);
+              if (looksComplete) break;
+            } catch (chunkErr) {
+              if (attempt === 2) {
+                failedChunks.push({ label: ch.label, start: ch.startSec, end: ch.endSec, error: chunkErr.message });
+              }
             }
           }
         }
@@ -404,16 +635,20 @@ export async function generateAiSrtForAudio({
       clearInterval(hb);
     }
 
-    // Sort by start time, snap to real acoustic pauses (+/-0.85s), and ensure non-overlapping cues
+    // Sort by start time; preserve exact acoustic word timestamps for Transcribe 1, snap fallback cues (+/-0.85s)
     allSegments.sort((a, b) => a.start - b.start);
     const cleaned = [];
     for (const s of allSegments) {
       if (!s.pali) continue;
-      let st = silences.ends.length ? snapToNearest(s.start, silences.ends, 0.85) : s.start;
-      let en = silences.starts.length ? snapToNearest(s.end, silences.starts, 0.85) : s.end;
-      if (en <= st + 0.35) {
-        st = s.start;
-        en = s.end;
+      let st = s.start;
+      let en = s.end;
+      if (!s._wordAligned) {
+        st = silences.ends.length ? snapToNearest(s.start, silences.ends, 0.85) : s.start;
+        en = silences.starts.length ? snapToNearest(s.end, silences.starts, 0.85) : s.end;
+        if (en <= st + 0.35) {
+          st = s.start;
+          en = s.end;
+        }
       }
       if (cleaned.length > 0) {
         const prev = cleaned[cleaned.length - 1];
@@ -422,7 +657,8 @@ export async function generateAiSrtForAudio({
         }
       }
       if (en > st + 0.15) {
-        cleaned.push({ ...s, start: st, end: en });
+        const { _wordAligned, ...cleanSeg } = s;
+        cleaned.push({ ...cleanSeg, start: st, end: en });
       }
     }
 
@@ -505,37 +741,55 @@ export async function retranscribeAudioRange({
       ]);
 
       const audioBase64 = fs.readFileSync(clipPath).toString('base64');
-      const prompt = [
-        `Listen carefully to this ${sl.dur.toFixed(1)}s Myanmar/Pali Buddhist chanting clip (${title || 'Paritta Chanting'}) and transcribe EVERY chanted line with EXACT acoustic timestamps.`,
-        'Strict Rules:',
-        `- Transcribe EVERY line from 0.0s to ${sl.dur.toFixed(1)}s. Do NOT skip or summarize.`,
-        '- STRICTLY Myanmar Unicode script ONLY (U+1000–U+109F). NEVER output Thai, Sinhala, Devanagari, or Latin characters!',
-        '- Keep EVERY cue short: 1.5s–5.2s, max 42 Myanmar characters per cue (1–2 short lines max).',
-        `- Timestamps MUST be exact seconds relative to THIS clip start (0.0 to ${sl.dur.toFixed(1)}).`,
-        '- Return ONLY a valid JSON array: [{"start": 0.8, "end": 4.1, "text": "..."}]',
-      ].join('\n');
-
-      const res = await callGeminiAudioSrt({ apiKey, audioBase64, prompt });
-      modelUsed = res.model;
-      const parsed = parseSrtOrJsonSegments(res.text, sl.start, sl.dur);
-      newSegs.push(...parsed);
+      let rangeParsed = [];
+      try {
+        const trRes = await callGeminiTranscribeWordTimestamps({
+          apiKey,
+          audioBase64,
+          offsetSec: sl.start,
+          maxChunkDur: sl.dur,
+        });
+        modelUsed = trRes.model;
+        rangeParsed = trRes.segments.map((s) => ({ ...s, _wordAligned: true }));
+      } catch {
+        const prompt = [
+          `Listen carefully to this ${sl.dur.toFixed(1)}s Myanmar/Pali Buddhist chanting clip (${title || 'Paritta Chanting'}) and transcribe EVERY chanted line with EXACT acoustic timestamps.`,
+          'Strict Rules:',
+          `- Transcribe EVERY line from 0.0s to ${sl.dur.toFixed(1)}s. Do NOT skip or summarize.`,
+          '- STRICTLY Myanmar Unicode script ONLY (U+1000–U+109F). NEVER output Thai, Sinhala, Devanagari, or Latin characters!',
+          '- Keep EVERY cue short: 1.5s–5.2s, max 42 Myanmar characters per cue (1–2 short lines max).',
+          `- Timestamps MUST be exact seconds relative to THIS clip start (0.0 to ${sl.dur.toFixed(1)}).`,
+          '- Return ONLY a valid JSON array: [{"start": 0.8, "end": 4.1, "text": "..."}]',
+        ].join('\n');
+        const res = await callGeminiAudioSrt({ apiKey, audioBase64, prompt });
+        modelUsed = res.model;
+        rangeParsed = parseSrtOrJsonSegments(res.text, sl.start, sl.dur);
+      }
+      newSegs.push(...rangeParsed);
     }
 
-    // Snap new range segments to real acoustic pauses
+    // Preserve exact acoustic word timestamps for Transcribe 1; snap fallback cues (+/-0.75s)
     newSegs.sort((a, b) => a.start - b.start);
     const snappedNew = [];
     for (const s of newSegs) {
       if (!s.pali) continue;
-      let st = silences.ends.length ? snapToNearest(s.start, silences.ends, 0.75) : s.start;
-      let en = silences.starts.length ? snapToNearest(s.end, silences.starts, 0.75) : s.end;
-      if (en <= st + 0.3) {
-        st = s.start;
-        en = s.end;
+      let st = s.start;
+      let en = s.end;
+      if (!s._wordAligned) {
+        st = silences.ends.length ? snapToNearest(s.start, silences.ends, 0.75) : s.start;
+        en = silences.starts.length ? snapToNearest(s.end, silences.starts, 0.75) : s.end;
+        if (en <= st + 0.3) {
+          st = s.start;
+          en = s.end;
+        }
       }
       if (snappedNew.length > 0 && st < snappedNew[snappedNew.length - 1].end) {
         snappedNew[snappedNew.length - 1].end = Number(Math.max(snappedNew[snappedNew.length - 1].start + 0.25, st).toFixed(2));
       }
-      if (en > st + 0.15) snappedNew.push({ ...s, start: st, end: en });
+      if (en > st + 0.15) {
+        const { _wordAligned, ...cleanSeg } = s;
+        snappedNew.push({ ...cleanSeg, start: st, end: en });
+      }
     }
 
     // Splice into existingSegments: keep everything outside [rStart, rEnd] untouched!
