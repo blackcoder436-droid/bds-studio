@@ -622,6 +622,22 @@ const MCP_TOOLS = [
       required: ['text'],
     },
   },
+  {
+    name: 'update_youtube_metadata',
+    description:
+      'Update Title, Description, and/or Tags on an already-uploaded YouTube video directly via YouTube Data API v3 (no re-upload needed). Fixes missing descriptions in 1 call.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        video_id: { type: 'string', description: 'YouTube video ID (e.g. VAs81hDN1GQ).' },
+        episode_id: { type: 'string', description: 'Optional episode_id to sync metadata with.' },
+        title: { type: 'string', description: 'Optional updated video title (<=100 chars).' },
+        description: { type: 'string', description: 'Updated video description (Burmese/English + chapters + credits + hashtags).' },
+        tags: { type: 'string', description: 'Optional comma-separated tags.' },
+      },
+      required: ['video_id'],
+    },
+  },
 ];
 
 function timingSafeMatch(a, b) {
@@ -2121,6 +2137,27 @@ export function attachMcpEndpoint(app, deps) {
         const d = await resp.json();
         if (!resp.ok) throw new Error(d.error || 'export_short failed');
         return { ok: true, job_id: d.jobId, status: 'queued', note: 'Poll get_job(job_id) for final 9:16 MP4.' };
+      }
+
+      case 'update_youtube_metadata': {
+        if (!youtubeManager) throw new Error('YouTube manager unavailable');
+        const resp = await fetch(`http://127.0.0.1:${process.env.PORT || 3456}/api/youtube/update-metadata`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(getMcpToken() ? { Authorization: `Bearer ${getMcpToken()}` } : {}),
+          },
+          body: JSON.stringify({
+            videoId: args.video_id,
+            episodeId: args.episode_id || '',
+            title: args.title,
+            description: args.description,
+            tags: args.tags,
+          }),
+        });
+        const d = await resp.json();
+        if (!resp.ok) throw new Error(d.error || 'update_youtube_metadata failed');
+        return d;
       }
 
       case 'publish_youtube_unlisted': {

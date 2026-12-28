@@ -467,5 +467,92 @@ export function createYouTubeManager(dataDir) {
     };
   }
 
-  return { getStatus, getAuthUrl, exchangeCode, disconnect, getValidAccessToken, listPlaylists, getChannelStats, uploadEpisode };
+  function buildDefaultDhammaDescription(ep = {}) {
+    const titleMy = ep.burmeseTitle || 'တရားတော်';
+    const titleEn = ep.englishSubtitle || 'DHAMMA';
+    const sayadaw = ep.sayadawName || 'မင်းကွန်းတိပိဋကဓရ ဆရာတော်ဘုရားကြီး';
+    const rounds = Math.max(1, Number(ep.rounds) || 1);
+    const toMm = (n) => String(n).replace(/\d/g, (d) => ['၀', '၁', '၂', '၃', '၄', '၅', '၆', '၇', '၈', '၉'][Number(d)]);
+    const roundsText = rounds > 1 ? ` (${toMm(rounds)}) ကြိမ် ရွတ်ဖတ်ပူဇော်ခြင်း` : ' ပါဠိတော်';
+    return [
+      `🙏 ${titleMy}${roundsText} — ${sayadaw} ရွတ်ဖတ်ပူဇော်တော်မူအပ်သော တရားတော် (မြန်မာစာတန်းထိုးအပြည့်အစုံ)။`,
+      '',
+      'နံနက်အိပ်ရာထ၊ ညအိပ်ရာဝင်ချိန်များတွင် စိတ်အေးချမ်းသာစွာ နာယူကြည်ညို၍ ကုသိုလ်တရား ပွားများနိုင်ကြပါစေ။',
+      '',
+      `🎙️ ရွတ်ဖတ်ပူဇော်သူ: ${sayadaw}`,
+      '🎧 အသံဖိုင်မူရင်း Credit: dhammadownload.com',
+      '🎬 Animation, Subtitle & Production: ကြာရိပ်ဓမ္မ တရားတော်များ (@KyarYeikDhamma)',
+      '',
+      '📩 Copyright / ဆက်သွယ်ရန်: myokoaung.dev@gmail.com',
+      '(မူပိုင်ခွင့်ဆိုင်ရာ ကိစ္စရပ်များရှိပါက အထက်ပါ email သို့ ဆက်သွယ်ပေးပါရန် မေတ္တာရပ်ခံအပ်ပါသည်။)',
+      '',
+      `#${titleMy.replace(/\s+/g, '')} #${titleEn.replace(/\s+/g, '')} #တရားတော်များ #ကြာရိပ်ဓမ္မ #MyanmarDhamma`,
+    ].join('\n');
+  }
+
+  async function updateVideoMetadata({ videoId, title, description, tags, categoryId = '22', fallbackOrigin = '' }) {
+    if (!videoId) throw new Error('videoId is required.');
+    const accessToken = await getValidAccessToken(fallbackOrigin);
+    // Fetch existing snippet first so unspecified fields are preserved
+    const getResp = await fetch(
+      `https://www.googleapis.com/youtube/v3/videos?part=snippet&id=${encodeURIComponent(videoId)}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    const getJson = await getResp.json();
+    const curSnippet = getJson.items?.[0]?.snippet;
+    if (!getResp.ok || !curSnippet) {
+      throw new Error(getJson.error?.message || `YouTube video not found: ${videoId}`);
+    }
+
+    const cleanTags =
+      tags !== undefined && tags !== null && String(tags).trim() !== ''
+        ? (Array.isArray(tags) ? tags : String(tags).split(','))
+            .map((t) => String(t).trim())
+            .filter(Boolean)
+            .slice(0, 30)
+        : curSnippet.tags || [];
+
+    const nextSnippet = {
+      title: String(title || curSnippet.title || '').slice(0, 100),
+      description: String(description !== undefined ? description : curSnippet.description || '').slice(0, 4900),
+      tags: cleanTags,
+      categoryId: String(categoryId || curSnippet.categoryId || '22'),
+      defaultLanguage: curSnippet.defaultLanguage || 'my',
+      defaultAudioLanguage: curSnippet.defaultAudioLanguage || 'my',
+    };
+
+    const putResp = await fetch('https://www.googleapis.com/youtube/v3/videos?part=snippet', {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+      },
+      body: JSON.stringify({ id: videoId, snippet: nextSnippet }),
+    });
+    const putJson = await putResp.json();
+    if (!putResp.ok || !putJson.id) {
+      throw new Error(putJson.error?.message || `YouTube metadata update failed (${putResp.status})`);
+    }
+    return {
+      ok: true,
+      videoId: putJson.id,
+      title: putJson.snippet?.title,
+      descriptionLength: (putJson.snippet?.description || '').length,
+      tagsCount: (putJson.snippet?.tags || []).length,
+      studioUrl: `https://studio.youtube.com/video/${putJson.id}/edit`,
+    };
+  }
+
+  return {
+    getStatus,
+    getAuthUrl,
+    exchangeCode,
+    disconnect,
+    getValidAccessToken,
+    listPlaylists,
+    getChannelStats,
+    uploadEpisode,
+    buildDefaultDhammaDescription,
+    updateVideoMetadata,
+  };
 }

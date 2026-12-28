@@ -550,6 +550,43 @@ app.get('/api/youtube/stats', async (req, res) => {
   }
 });
 
+app.post('/api/youtube/update-metadata', async (req, res) => {
+  try {
+    const { videoId = '', episodeId = '', title, description, tags, categoryId } = req.body || {};
+    const ep = episodeId ? episodeManager.get(episodeId) : null;
+    const targetVideoId = String(videoId || ep?.youtube?.videoId || '').trim();
+    if (!targetVideoId) return res.status(400).json({ error: 'videoId (or episodeId with uploaded video) is required.' });
+    const origin = `${req.protocol}://${req.get('host')}`;
+    const finalDescription =
+      description !== undefined && String(description).trim()
+        ? String(description)
+        : ep
+          ? youtubeManager.buildDefaultDhammaDescription(ep)
+          : undefined;
+    const result = await youtubeManager.updateVideoMetadata({
+      videoId: targetVideoId,
+      title,
+      description: finalDescription,
+      tags,
+      categoryId,
+      fallbackOrigin: origin,
+    });
+    if (ep) {
+      episodeManager.update(ep.id, {
+        youtube: {
+          ...(ep.youtube || {}),
+          ...(title ? { title } : {}),
+          ...(finalDescription !== undefined ? { description: finalDescription } : {}),
+          ...(tags !== undefined ? { tags } : {}),
+        },
+      });
+    }
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message || String(err) });
+  }
+});
+
 // ===== DISK USAGE & AUTO-CLEANUP + AI OPS + QA SHEET =====
 function getDirStats(dirPath) {
   let bytes = 0;
@@ -1092,13 +1129,21 @@ app.post('/api/youtube/upload', (req, res) => {
 
   (async () => {
     try {
+      const finalTitle = String(title || ep.youtube?.title || ep.burmeseTitle || 'ကြာရိပ်ဓမ္မ တရားတော်').trim();
+      const finalDescription =
+        String(description || ep.youtube?.description || '').trim() ||
+        youtubeManager.buildDefaultDhammaDescription(ep);
+      const finalTags =
+        String(tags || ep.youtube?.tags || '').trim() ||
+        `${ep.burmeseTitle || 'တရားတော်'}, ${ep.englishSubtitle || 'DHAMMA'}, မင်းကွန်းဆရာတော်, တရားတော်များ, မြန်မာစာတန်းထိုး, ကြာရိပ်ဓမ္မ, KyarYeikDhamma`;
+
       const result = await youtubeManager.uploadEpisode({
         videoPath,
         thumbnailPath,
         srtPath,
-        title: title || ep.youtube?.title || ep.burmeseTitle,
-        description: description || ep.youtube?.description || '',
-        tags: tags || ep.youtube?.tags || '',
+        title: finalTitle,
+        description: finalDescription,
+        tags: finalTags,
         visibility: visibility || ep.youtube?.visibility || 'unlisted',
         categoryId,
         publishAt,
@@ -1118,9 +1163,9 @@ app.post('/api/youtube/upload', (req, res) => {
       persistJobs();
       episodeManager.update(ep.id, {
         youtube: {
-          title,
-          description,
-          tags,
+          title: finalTitle,
+          description: finalDescription,
+          tags: finalTags,
           visibility: result.visibility,
           playlistId: playlistId || ep.youtube?.playlistId || '',
           status: 'uploaded',
