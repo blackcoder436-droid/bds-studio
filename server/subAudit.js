@@ -1,7 +1,7 @@
 import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
-import { parseSrtOrJsonSegments, callGeminiTranscribeWordTimestamps } from './aiSrt.js';
+import { parseSrtOrJsonSegments, callGeminiTranscribeWordTimestamps, normalizeMyanmarAsrSpacing } from './aiSrt.js';
 import {
   countForeignChars,
   transliterateForeignPaliToMyanmar,
@@ -595,7 +595,16 @@ export async function cleanAndProofreadPaliSubtitles({
   }, 25000);
 
   try {
-    // Pass 1: Batch proofread (fixes foreign script + obvious broken ASR words only; preserves valid variants)
+    // Pass 0: Deterministically remove bogus syllable spaces & stacked-consonant echo stutters before LLM proofread
+    for (let i = 0; i < list.length; i++) {
+      const norm = normalizeMyanmarAsrSpacing(list[i].pali);
+      if (norm && norm !== list[i].pali) {
+        list[i] = { ...list[i], pali: norm };
+        fixedCount++;
+      }
+    }
+
+    // Pass 1: Batch proofread (fixes spaced Myanmar syllables, ASR Pali spelling typos & foreign script!)
     for (let b = 0; b < totalBatches; b++) {
       const startIdx = b * batchSize;
       const endIdx = Math.min(list.length, startIdx + batchSize);
@@ -606,11 +615,12 @@ export async function cleanAndProofreadPaliSubtitles({
 
       const payload = slice.map((s, k) => ({ i: k, t: s.pali }));
       const prompt = [
-        `Proofread these Theravada Buddhist Pali/Burmese chanting subtitles (${title || 'Paritta / Dhamma'}).`,
+        `Proofread and fix spelling & Myanmar spacing in these Theravada Buddhist Pali + Burmese chanting subtitles (${title || 'Paritta / Dhamma'}).`,
         'Strict Rules:',
-        '- MUST convert EVERY Thai (U+0E00-0E7F), Devanagari, Sinhala, Khmer, or stray Latin character into proper Myanmar Unicode Pali (e.g. "อัตတသမ္မာပဏိဓိ" -> "အတ္တသမ္မာပဏိဓိ"). ZERO non-Myanmar letters allowed.',
-        '- Fix ONLY high-confidence ASR/script errors. Do NOT rewrite valid Pali spelling variants when unsure.',
-        '- Keep the EXACT same array length and index `i` for every item. Never merge/split/delete.',
+        '- REMOVE artificial spaces between Myanmar/Pali syllables inside words (e.g. "သ မ န္တာ စ က္က ဝါ ဠေ သု" -> "သမန္တာ စက္ကဝါဠေသု", "ပတ်ဝန်းကျင် မှ" -> "ပတ်ဝန်းကျင်မှ", "ဓ မ္မ သ ဝ န ကာ လော အ ယံ ဘ ဒ္ဒ န္တာ" -> "ဓမ္မဿဝန ကာလော အယံ ဘဒ္ဒန္တာ"). Keep clean spaces ONLY between separate words/phrases.',
+        '- FIX obvious ASR Pali & Burmese spelling errors and duplicate consonant stutters (e.g. "စက္ကကဝါဠေသု" -> "စက္ကဝါဠေသု", "အတြာဂစ္ဆဆန္တု" -> "အတြာဂစ္ဆန္တု", "သဒ္ဓမ္မံ မုနိရာဇဿ သုဏန္တု", "သဂ္ဂမောက္ခဒံ", "တရားဒေသနာ ဖြာဖြာ" -> "တရားဒေသနာ အဖြာဖြာ").',
+        '- MUST convert EVERY Thai (U+0E00-0E7F), Devanagari, Sinhala, Khmer, or stray Latin character into proper Myanmar Unicode Pali. ZERO non-Myanmar letters allowed.',
+        '- Keep the EXACT same array length and index `i` for every item so timing alignment stays 100% intact. Never merge/split/delete items.',
         '- Return ONLY a valid JSON array [{"i": 0, "t": "..."}] with no markdown.',
         '',
         JSON.stringify(payload),

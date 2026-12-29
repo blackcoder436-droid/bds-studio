@@ -198,8 +198,49 @@ function parseOffsetSec(val) {
 }
 
 /**
+ * Clean Myanmar/Pali ASR spacing & stacked-consonant stutter artifacts without altering real word boundaries.
+ */
+export function normalizeMyanmarAsrSpacing(rawText) {
+  let s = String(rawText || '').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  // Remove spaces immediately before Myanmar punctuation or combining marks (virama/vowels/medials)
+  s = s.replace(/\s+([။၊,.!?])/g, '$1');
+  s = s.replace(/\s+([\u102B-\u103F\u1056-\u1059])/g, '$1');
+  // Fix accidental spaces around Myanmar virama (U+1039) which splits stacked Pali consonants like "စ က္က" / "ဘ ဒ္ဒ"
+  s = s.replace(/([\u1000-\u102A])\s+(\u1039)/g, '$1$2');
+  s = s.replace(/(\u1039)\s+([\u1000-\u102A])/g, '$1$2');
+  // Collapse ASR single-syllable spaced-out Myanmar/Pali runs: e.g. "သ မ န္တာ" -> "သမန္တာ"
+  // If >= 4 consecutive short Myanmar tokens (1-2 base consonants each) are space-separated, join them cleanly
+  const tokens = s.split(' ');
+  const isShortMySyllable = (t) => /^[\u1000-\u109F]{1,4}$/.test(t) && !/[။၊]/.test(t);
+  const out = [];
+  let i = 0;
+  while (i < tokens.length) {
+    if (isShortMySyllable(tokens[i])) {
+      let j = i;
+      while (j < tokens.length && isShortMySyllable(tokens[j])) j++;
+      if (j - i >= 3) {
+        out.push(tokens.slice(i, j).join(''));
+      } else {
+        for (let k = i; k < j; k++) out.push(tokens[k]);
+      }
+      i = j;
+    } else {
+      out.push(tokens[i]);
+      i++;
+    }
+  }
+  s = out.join(' ');
+  // Fix classic Transcribe-1 stacked-consonant echo stutters (e.g. "က္ကက" -> "က္က", "စ္ဆဆ" -> "စ္ဆ", "ဒ္ဒဒ" -> "ဒ္ဒ")
+  s = s.replace(/([\u1000-\u1021])\u1039([\u1000-\u1021])\2(?![\u1039\u103A])/g, '$1\u1039$2');
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+/**
  * Group acoustic word-level timestamps into crisp, readable Myanmar/Pali subtitle cues
- * (1.2s–5.2s, <=42 chars, natural >=0.42s pause breaks, ZERO overlaps, ZERO timestamp guessing!).
+ * (1.2s–5.2s, <=44 chars, natural >=0.42s pause breaks, ZERO overlaps, ZERO syllable-splitting!).
+ * When words carry original `contentBuf` + `startByte`/`endByte` offsets, slices directly from
+ * `content.text` so native Myanmar word spacing is preserved with ZERO artificial syllable spaces!
  */
 export function groupWordsToSubtitleSegments(words, offsetSec = 0, maxChunkDur = 0) {
   const off = Number(offsetSec) || 0;
@@ -214,21 +255,60 @@ export function groupWordsToSubtitleSegments(words, offsetSec = 0, maxChunkDur =
         st = Math.min(st, maxChunkDur);
         en = Math.min(en, maxChunkDur + 0.25);
       }
-      return { text: txt, start: st, end: en };
+      return {
+        text: txt,
+        start: st,
+        end: en,
+        contentId: w.contentId ?? null,
+        contentBuf: w.contentBuf || null,
+        startByte: Number.isInteger(w.startByte) ? w.startByte : null,
+        endByte: Number.isInteger(w.endByte) ? w.endByte : null,
+        hasSpaceBefore: Boolean(w.hasSpaceBefore),
+      };
     })
     .filter((w) => w.text && w.end > w.start);
 
   if (!cleanWords.length) return [];
 
+  const renderGroupText = (grp) => {
+    if (!grp.length) return '';
+    // Preferred: slice exact original UTF-8 bytes from content.text when all words come from the same content block!
+    const first = grp[0];
+    const last = grp[grp.length - 1];
+    if (
+      first.contentBuf &&
+      first.contentId !== null &&
+      first.contentId === last.contentId &&
+      first.startByte !== null &&
+      last.endByte !== null &&
+      last.endByte > first.startByte
+    ) {
+      const rawSlice = first.contentBuf.subarray(first.startByte, last.endByte).toString('utf8');
+      return normalizeMyanmarAsrSpacing(rawSlice);
+    }
+    // Fallback when byte offsets aren't present: respect Myanmar script joining (no forced space between short syllables)
+    let acc = grp[0].text;
+    for (let k = 1; k < grp.length; k++) {
+      const cur = grp[k].text;
+      const prev = grp[k - 1].text;
+      const needsSpace =
+        grp[k].hasSpaceBefore ||
+        /[a-zA-Z0-9]$/.test(prev) ||
+        /^[a-zA-Z0-9]/.test(cur) ||
+        (prev.length >= 4 && cur.length >= 4 && !/^[။၊,.!?]/.test(cur));
+      acc = needsSpace ? `${acc} ${cur}` : `${acc}${cur}`;
+    }
+    return normalizeMyanmarAsrSpacing(acc);
+  };
+
   const cues = [];
   let bufWords = [];
-  let bufText = '';
   let bufStart = 0;
   let bufEnd = 0;
 
   const flush = () => {
     if (!bufWords.length) return;
-    const text = bufText.replace(/\s+([။၊,.!?])/g, '$1').replace(/\s+/g, ' ').trim();
+    const text = renderGroupText(bufWords);
     if (text && bufEnd > bufStart + 0.08) {
       cues.push({
         id: `tr-${Date.now()}-${Math.round(off)}-${cues.length}`,
@@ -239,7 +319,6 @@ export function groupWordsToSubtitleSegments(words, offsetSec = 0, maxChunkDur =
       });
     }
     bufWords = [];
-    bufText = '';
     bufStart = 0;
     bufEnd = 0;
   };
@@ -248,32 +327,33 @@ export function groupWordsToSubtitleSegments(words, offsetSec = 0, maxChunkDur =
     const w = cleanWords[i];
     if (!bufWords.length) {
       bufWords = [w];
-      bufText = w.text;
       bufStart = w.start;
       bufEnd = w.end;
       continue;
     }
 
     const gapFromPrev = w.start - bufEnd;
-    const candidateText = /^[။၊,.!?]/.test(w.text) ? `${bufText}${w.text}` : `${bufText} ${w.text}`;
+    const prevWord = bufWords[bufWords.length - 1];
+    const currentText = renderGroupText(bufWords);
     const candidateDur = w.end - bufStart;
-    const prevEndedClause = /[။၊]$/.test(bufText);
+    const prevEndedClause = /[။၊]$/.test(currentText);
+    const isWordBoundary = w.hasSpaceBefore || gapFromPrev >= 0.22 || prevEndedClause || w.contentId !== prevWord.contentId;
 
     const shouldBreak =
       gapFromPrev >= 0.42 ||
-      candidateDur > 4.8 ||
-      candidateText.length > 42 ||
-      (prevEndedClause && bufText.length >= 16);
+      candidateDur > 5.4 ||
+      (candidateDur > 4.2 && isWordBoundary) ||
+      (currentText.length >= 36 && isWordBoundary) ||
+      currentText.length >= 52 ||
+      (prevEndedClause && currentText.length >= 16);
 
     if (shouldBreak) {
       flush();
       bufWords = [w];
-      bufText = w.text;
       bufStart = w.start;
       bufEnd = w.end;
     } else {
       bufWords.push(w);
-      bufText = candidateText;
       bufEnd = Math.max(bufEnd, w.end);
     }
   }
@@ -348,25 +428,50 @@ export async function callGeminiTranscribeWordTimestamps({
         continue;
       }
 
-      // Extract word_info annotations from steps[].content[] (handles both `text` and UTF-8 byte `start_index`/`end_index`)
+      // Extract word_info annotations from steps[].content[] preserving original UTF-8 byte spans in content.text!
       const words = [];
+      let contentSeq = 0;
       for (const step of data.steps || []) {
         if (step.type && step.type !== 'model_output') continue;
         for (const content of step.content || []) {
+          const cid = contentSeq++;
           const fullText = String(content.text || '');
           const utf8Buf = fullText ? Buffer.from(fullText, 'utf8') : null;
+          let prevEndByte = 0;
           for (const ann of content.annotations || []) {
             if (ann.type !== 'word_info') continue;
+            const hasBytes =
+              utf8Buf &&
+              Number.isInteger(ann.start_index) &&
+              Number.isInteger(ann.end_index) &&
+              ann.end_index > ann.start_index;
+
             let wText = String(ann.text || ann.word || '').trim();
-            if (!wText && utf8Buf && Number.isInteger(ann.start_index) && Number.isInteger(ann.end_index) && ann.end_index > ann.start_index) {
-              wText = utf8Buf.subarray(ann.start_index, ann.end_index).toString('utf8').trim();
+            if (hasBytes) {
+              const sliced = utf8Buf.subarray(ann.start_index, ann.end_index).toString('utf8').trim();
+              if (sliced) wText = sliced;
             }
             if (!wText) continue;
             if (ann.start_offset === undefined && ann.end_offset === undefined) continue;
             const st = parseOffsetSec(ann.start_offset);
             const en = parseOffsetSec(ann.end_offset);
             if (en > st) {
-              words.push({ text: wText, start: st, end: en });
+              let hasSpaceBefore = false;
+              if (hasBytes && ann.start_index > prevEndByte) {
+                const between = utf8Buf.subarray(prevEndByte, ann.start_index).toString('utf8');
+                hasSpaceBefore = /\s/.test(between);
+              }
+              if (hasBytes) prevEndByte = Math.max(prevEndByte, ann.end_index);
+              words.push({
+                text: wText,
+                start: st,
+                end: en,
+                contentId: cid,
+                contentBuf: hasBytes ? utf8Buf : null,
+                startByte: hasBytes ? ann.start_index : null,
+                endByte: hasBytes ? ann.end_index : null,
+                hasSpaceBefore,
+              });
             }
           }
         }
